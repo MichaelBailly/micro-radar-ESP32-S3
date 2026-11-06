@@ -2,7 +2,8 @@
 
 #include "LGFX.h"
 
-void DrawScanLines(LGFX_Sprite& buf, const int x0, const int y0, const int x1, const int y1, const int thickness, const int trailBrightness, const int spacing)
+// r/g/b act as 0-or-1 channel multipliers: (0,1,0) = green sweep, (1,1,1) = grey sweep
+void DrawScanLines(LGFX_Sprite& buf, const int x0, const int y0, const int x1, const int y1, const int thickness, const int trailBrightness, const int spacing, const uint8_t r, const uint8_t g, const uint8_t b)
 {
     float dx = x1 - x0;
     float dy = y1 - y0;
@@ -20,13 +21,13 @@ void DrawScanLines(LGFX_Sprite& buf, const int x0, const int y0, const int x1, c
         buf.drawLine(
             x0, y0,
             x1 + (px * (i * spacing)), y1 + (py * (i * spacing)),
-            lgfx::color888(0, brightness, 0)
+            lgfx::color888(r * brightness, g * brightness, b * brightness)
         );
     }
 
     buf.drawLine(
         x0, y0,
         x1 + (px * (thickness * spacing)), y1 + (py * (thickness * spacing)),
-        lgfx::color888(0, 200, 0)
+        lgfx::color888(r * 200, g * 200, b * 200)
     );
 }

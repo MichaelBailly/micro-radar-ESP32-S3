@@ -65,19 +65,22 @@ void setup()
 
 void loop()
 {
-  aircraftManager.Update();
-
   // draw cycle
   backbuffer.fillScreen(lgfx::color888(0, 0, 0));
 
   String renderScanlines = configServer.GetStoredString("scanline");
   if (renderScanlines.isEmpty() || renderScanlines == "true") {
+    const bool healthy = aircraftManager.IsFetchHealthy();
+    const uint8_t sweepR = healthy ? 0 : 1;
+    const uint8_t sweepB = healthy ? 0 : 1;
+
     DrawScanLines(backbuffer,
       SCREEN_SIZE_DIV_2 - 1,
       SCREEN_SIZE_DIV_2 - 1,
       SCREEN_SIZE_DIV_2 - 1 + (std::cos(millis() / 3000.0f) * SCREEN_SIZE_DIV_2),
       SCREEN_SIZE_DIV_2 - 1 + (std::sin(millis() / 3000.0f) * SCREEN_SIZE_DIV_2),
-      40, 128, 10
+      40, 128, 10,
+      sweepR, 1, sweepB
     );
   }
 
