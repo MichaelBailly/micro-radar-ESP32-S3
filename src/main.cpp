@@ -1,90 +1,98 @@
 #include <Arduino.h>
-#include <ArduinoJson.h>
 #include <WiFiManager.h>
-
 #include "LGFX.h"
 #include "WiFiManagerHelpers.h"
-#include "ConfigurationWebServer.h"
-#include "HttpRequestManager.h"
-#include "OpenSkyAuthTokenHandler.h"
-#include "AircraftManager.h"
-#include "DrawHelpers.h"
-#include "models/Aircraft.h"
-#include "models/TrackedAircraft.h"
+#include "ApiServer.h"
+#include "figure.h"
 
 // Optional hard-coded Wi-Fi credentials. Leave both blank to skip pre-baking them and use the setup hotspot instead.
 const char* preconfiguredWifiSsid = "";
 const char* preconfiguredWifiPassword = "";
 
 constexpr int SCREEN_SIZE = 480;
-constexpr int SCREEN_SIZE_DIV_2 = (SCREEN_SIZE / 2);
 
-LGFX tft;
-LGFX_Sprite backbuffer(&tft);
+LGFX display;
+static LGFX_Sprite sprite(&display);
+static VitruveFigure figure;
 
 WiFiManager wm;
-ConfigurationWebServer configServer;
-HttpRequestManager http;
-OpenSkyAuthTokenHandler authHandler(http);
-
-AircraftManager aircraftManager(configServer, authHandler, http, tft);
+ApiServer apiServer;
 
 void setup()
 {
-  Serial.begin(115200);
-  // delay(1000); // avoids immediate serial output being cut off - uncomment if needed
+    Serial.begin(115200);
 
-  // initialise LGFX + screen (expander reset, panel init, backlight)
-  tft.init();
+    // Initialise LGFX + screen (TCA9554 expander reset, ST7701 RGB panel init, backlight)
+    display.init();
 
-  backbuffer.setColorDepth(8);
-  backbuffer.setPsram(true); // 480x480 framebuffer is too big for internal RAM
-  backbuffer.createSprite(SCREEN_SIZE, SCREEN_SIZE);
+    // Parse the embedded SVG and flatten all geometry (NanoSVG, once). Done
+    // early, before WiFi and the frame buffer take their share of the heap.
+    if (!figure.begin())
+        Serial.println("SVG parse failed");
 
-  // establish WiFi connection
-  tft.fillScreen(lgfx::color888(0, 0, 0));
-  tft.setTextSize(2);
-  tft.setTextColor(lgfx::color888(0, 255, 0));
-  tft.drawCentreString("Connecting to WiFi...", SCREEN_SIZE / 2, SCREEN_SIZE / 2);
+    // Establish WiFi connection
+    display.fillScreen(lgfx::color888(0, 0, 0));
+    display.setTextSize(2);
+    display.setTextColor(lgfx::color888(0, 255, 0));
+    display.drawCentreString("Connecting to WiFi...", SCREEN_SIZE / 2, SCREEN_SIZE / 2);
 
-  WiFiManagerHelpers::ConfigureWiFiManager(wm, tft);
+    WiFiManagerHelpers::ConfigureWiFiManager(wm, display);
 
-  if (strlen(preconfiguredWifiSsid) > 0) {
-    WiFi.begin(preconfiguredWifiSsid, preconfiguredWifiPassword);
-    WiFi.waitForConnectResult();
-  }
+    WiFi.setHostname("vitruve");
 
-  wm.autoConnect(WiFiManagerHelpers::WiFiManagerName);
+    if (strlen(preconfiguredWifiSsid) > 0) {
+        WiFi.begin(preconfiguredWifiSsid, preconfiguredWifiPassword);
+        WiFi.waitForConnectResult();
+    }
 
-  // begin background server for configuration
-  configServer.Initialise();
+    wm.autoConnect(WiFiManagerHelpers::WiFiManagerName);
 
-  // initialise aircraft manager
-  aircraftManager.Initialise();
+    // Begin API server once WiFi is up
+    apiServer.Initialise();
+
+    // Frame buffer: 480x480 RGB565 (~450 KB), allocated in octal PSRAM.
+    sprite.setColorDepth(16);
+    sprite.setPsram(true);
+    if (sprite.createSprite(SCREEN_SIZE, SCREEN_SIZE) == nullptr)
+    {
+        Serial.println("Failed to allocate 480x480 sprite");
+        while (true)
+            delay(1000);
+    }
 }
 
 void loop()
 {
-  // draw cycle
-  backbuffer.fillScreen(lgfx::color888(0, 0, 0));
+    apiServer.HandleClient();
 
-  String renderScanlines = configServer.GetStoredString("scanline");
-  if (renderScanlines.isEmpty() || renderScanlines == "true") {
-    const bool healthy = aircraftManager.IsFetchHealthy();
-    const uint8_t sweepR = healthy ? 0 : 1;
-    const uint8_t sweepB = healthy ? 0 : 1;
+    static float t = 0.0f;
+    static uint32_t frames = 0, started = millis();
 
-    DrawScanLines(backbuffer,
-      SCREEN_SIZE_DIV_2 - 1,
-      SCREEN_SIZE_DIV_2 - 1,
-      SCREEN_SIZE_DIV_2 - 1 + (std::cos(millis() / 3000.0f) * SCREEN_SIZE_DIV_2),
-      SCREEN_SIZE_DIV_2 - 1 + (std::sin(millis() / 3000.0f) * SCREEN_SIZE_DIV_2),
-      40, 128, 10,
-      sweepR, 1, sweepB
-    );
-  }
+    const ApiServer::LimbCommand& cmd = apiServer.GetLimbCommand();
+    if (cmd.manualMode)
+    {
+        // Limbs are configured through the API; automatic animation stops.
+        figure.setLimbAngle(VitruveFigure::LIMB_LEFT_ARM, cmd.leftArm);
+        figure.setLimbAngle(VitruveFigure::LIMB_RIGHT_ARM, cmd.rightArm);
+        figure.setLimbAngle(VitruveFigure::LIMB_LEFT_LEG, cmd.leftLeg);
+        figure.setLimbAngle(VitruveFigure::LIMB_RIGHT_LEG, cmd.rightLeg);
+    }
+    else
+    {
+        t += 0.045f;
+        figure.setLimbAngle(VitruveFigure::LIMB_RIGHT_ARM, 28.0f * sinf(t));
+        figure.setLimbAngle(VitruveFigure::LIMB_LEFT_ARM, 28.0f * sinf(t + 1.2f));
+        figure.setLimbAngle(VitruveFigure::LIMB_RIGHT_LEG, 16.0f * sinf(t + 2.4f));
+        figure.setLimbAngle(VitruveFigure::LIMB_LEFT_LEG, 16.0f * sinf(t + 3.6f));
+    }
 
-  aircraftManager.Draw(backbuffer);
-  backbuffer.pushSprite(0, 0);
+    figure.render(sprite);
+    sprite.pushSprite(0, 0);
+
+    if (++frames == 100)
+    {
+        Serial.printf("avg frame: %.1f ms\n", (millis() - started) / 100.0f);
+        frames = 0;
+        started = millis();
+    }
 }
-
