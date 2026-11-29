@@ -208,10 +208,28 @@ void ConfigurationWebServer::Initialise() {
     server.begin();
 }
 
-const String ConfigurationWebServer::GetStoredString(const char* key)
+RadarConfig ConfigurationWebServer::LoadConfig()
 {
+    RadarConfig cfg;
+
     prefs.begin("config", true);
-    const String value = prefs.getString(key, "");
+    cfg.latitude = prefs.getString("latitude", "0").toDouble();
+    cfg.longitude = prefs.getString("longitude", "0").toDouble();
+
+    const double parsedRadius = prefs.getString("radius", "0.2").toDouble();
+    cfg.radius = parsedRadius > 0.0 ? parsedRadius : 0.2;
+
+    cfg.openskyClientId = prefs.getString("opensky-id", "");
+    cfg.openskyClientSecret = prefs.getString("opensky-secret", "");
+
+    const String scanline = prefs.getString("scanline", "true");
+    const String infoText = prefs.getString("infotext", "true");
+    const String triangles = prefs.getString("triangle", "true");
     prefs.end();
-    return value;
+
+    cfg.showScanline = scanline.isEmpty() || scanline == "true";
+    cfg.showInfoText = infoText.isEmpty() || infoText == "true";
+    cfg.showTriangles = triangles.isEmpty() || triangles == "true";
+
+    return cfg;
 }

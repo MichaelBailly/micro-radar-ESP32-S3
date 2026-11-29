@@ -22,11 +22,12 @@ namespace ws28c
     constexpr uint8_t BIT_TP_RST     = 0x02;  // EXIO2
     constexpr uint8_t BIT_LCD_CS     = 0x04;  // EXIO3
 
-    constexpr int PIN_I2C_SDA = 15;
-    constexpr int PIN_I2C_SCL = 7;
+    constexpr int DISPLAY_SIZE  = 480;
+    constexpr int PIN_I2C_SDA   = 15;
+    constexpr int PIN_I2C_SCL   = 7;
     constexpr int PIN_BACKLIGHT = 6;
 
-    static void expanderWrite(uint8_t reg, uint8_t value)
+    inline void expanderWrite(uint8_t reg, uint8_t value)
     {
         Wire.beginTransmission(TCA9554_ADDR);
         Wire.write(reg);
@@ -34,7 +35,7 @@ namespace ws28c
         Wire.endTransmission();
     }
 
-    static void expanderOutput(uint8_t value)
+    inline void expanderOutput(uint8_t value)
     {
         expanderWrite(REG_OUTPUT, value);
     }
@@ -124,10 +125,10 @@ public:
     {
         {
             auto cfg = _panel.config();
-            cfg.memory_width  = 480;
-            cfg.memory_height = 480;
-            cfg.panel_width   = 480;
-            cfg.panel_height  = 480;
+            cfg.memory_width  = ws28c::DISPLAY_SIZE;
+            cfg.memory_height = ws28c::DISPLAY_SIZE;
+            cfg.panel_width   = ws28c::DISPLAY_SIZE;
+            cfg.panel_height  = ws28c::DISPLAY_SIZE;
             cfg.offset_x      = 0;
             cfg.offset_y      = 0;
             cfg.invert        = false;  // vendor list never sends 0x21

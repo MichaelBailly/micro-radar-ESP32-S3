@@ -3,6 +3,13 @@
 #include <ESPAsyncWebServer.h>
 #include <Preferences.h>
 
+#include "RadarRenderer.h"
+
+struct RadarConfig : public radar::RadarViewConfig {
+    String openskyClientId;
+    String openskyClientSecret;
+};
+
 class ConfigurationWebServer {
 private:
     AsyncWebServer server;
@@ -13,5 +20,5 @@ public:
     ConfigurationWebServer(int port) : server(port), prefs() {}
 
     void Initialise();
-    [[nodiscard]] const String GetStoredString(const char* key);
+    [[nodiscard]] RadarConfig LoadConfig();
 };

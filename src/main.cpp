@@ -1,90 +1,72 @@
-#include <Arduino.h>
-#include <ArduinoJson.h>
-#include <WiFiManager.h>
+#ifndef PIO_UNIT_TESTING
 
-#include "LGFX.h"
+#include <Arduino.h>
+#include <WiFiManager.h>
+#include <vector>
+
+#include "RadarDisplay.h"
 #include "WiFiManagerHelpers.h"
 #include "ConfigurationWebServer.h"
 #include "HttpRequestManager.h"
 #include "OpenSkyAuthTokenHandler.h"
 #include "AircraftManager.h"
-#include "DrawHelpers.h"
-#include "models/Aircraft.h"
-#include "models/TrackedAircraft.h"
 
 // Optional hard-coded Wi-Fi credentials. Leave both blank to skip pre-baking them and use the setup hotspot instead.
 const char* preconfiguredWifiSsid = "";
 const char* preconfiguredWifiPassword = "";
 
-constexpr int SCREEN_SIZE = 480;
-constexpr int SCREEN_SIZE_DIV_2 = (SCREEN_SIZE / 2);
+constexpr TickType_t FRAME_INTERVAL_TICKS = pdMS_TO_TICKS(33); // ~30 FPS cap
 
-LGFX tft;
-LGFX_Sprite backbuffer(&tft);
-
+RadarDisplay display;
 WiFiManager wm;
 ConfigurationWebServer configServer;
+RadarConfig radarConfig;
 HttpRequestManager http;
 OpenSkyAuthTokenHandler authHandler(http);
+AircraftManager aircraftManager(radarConfig, authHandler, http);
 
-AircraftManager aircraftManager(configServer, authHandler, http, tft);
+std::vector<AircraftSnapshot> renderSnapshot;
+TickType_t lastFrameWake = 0;
 
 void setup()
 {
-  Serial.begin(115200);
-  // delay(1000); // avoids immediate serial output being cut off - uncomment if needed
+    Serial.begin(115200);
+    // delay(1000); // avoids immediate serial output being cut off - uncomment if needed
 
-  // initialise LGFX + screen (expander reset, panel init, backlight)
-  tft.init();
+    // initialise LGFX + screen (expander reset, panel init, backlight, 16-bit backbuffer)
+    display.Initialise();
 
-  backbuffer.setColorDepth(8);
-  backbuffer.setPsram(true); // 480x480 framebuffer is too big for internal RAM
-  backbuffer.createSprite(SCREEN_SIZE, SCREEN_SIZE);
+    // establish WiFi connection
+    display.ShowConnectingScreen();
 
-  // establish WiFi connection
-  tft.fillScreen(lgfx::color888(0, 0, 0));
-  tft.setTextSize(2);
-  tft.setTextColor(lgfx::color888(0, 255, 0));
-  tft.drawCentreString("Connecting to WiFi...", SCREEN_SIZE / 2, SCREEN_SIZE / 2);
+    WiFiManagerHelpers::ConfigureWiFiManager(wm, display);
 
-  WiFiManagerHelpers::ConfigureWiFiManager(wm, tft);
+    if (strlen(preconfiguredWifiSsid) > 0) {
+        WiFi.begin(preconfiguredWifiSsid, preconfiguredWifiPassword);
+        WiFi.waitForConnectResult();
+    }
 
-  if (strlen(preconfiguredWifiSsid) > 0) {
-    WiFi.begin(preconfiguredWifiSsid, preconfiguredWifiPassword);
-    WiFi.waitForConnectResult();
-  }
+    wm.autoConnect(WiFiManagerHelpers::WiFiManagerName);
 
-  wm.autoConnect(WiFiManagerHelpers::WiFiManagerName);
+    // load configuration once (saving via web UI restarts the device)
+    radarConfig = configServer.LoadConfig();
 
-  // begin background server for configuration
-  configServer.Initialise();
+    // begin background server for configuration
+    configServer.Initialise();
 
-  // initialise aircraft manager
-  aircraftManager.Initialise();
+    // initialise aircraft manager
+    aircraftManager.Initialise();
+
+    lastFrameWake = xTaskGetTickCount();
 }
 
 void loop()
 {
-  // draw cycle
-  backbuffer.fillScreen(lgfx::color888(0, 0, 0));
+    const unsigned long now = millis();
+    aircraftManager.BuildRenderSnapshot(renderSnapshot, now);
+    display.RenderFrame(radarConfig, renderSnapshot, aircraftManager.IsFetchHealthy(), now);
 
-  String renderScanlines = configServer.GetStoredString("scanline");
-  if (renderScanlines.isEmpty() || renderScanlines == "true") {
-    const bool healthy = aircraftManager.IsFetchHealthy();
-    const uint8_t sweepR = healthy ? 0 : 1;
-    const uint8_t sweepB = healthy ? 0 : 1;
-
-    DrawScanLines(backbuffer,
-      SCREEN_SIZE_DIV_2 - 1,
-      SCREEN_SIZE_DIV_2 - 1,
-      SCREEN_SIZE_DIV_2 - 1 + (std::cos(millis() / 3000.0f) * SCREEN_SIZE_DIV_2),
-      SCREEN_SIZE_DIV_2 - 1 + (std::sin(millis() / 3000.0f) * SCREEN_SIZE_DIV_2),
-      40, 128, 10,
-      sweepR, 1, sweepB
-    );
-  }
-
-  aircraftManager.Draw(backbuffer);
-  backbuffer.pushSprite(0, 0);
+    vTaskDelayUntil(&lastFrameWake, FRAME_INTERVAL_TICKS);
 }
 
+#endif // PIO_UNIT_TESTING

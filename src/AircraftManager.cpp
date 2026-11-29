@@ -1,30 +1,21 @@
 #include "AircraftManager.h"
 
-constexpr int SCREEN_SIZE = 480;
-constexpr int SCREEN_SIZE_DIV_2 = (SCREEN_SIZE / 2);
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
 #include <ArduinoJson.h>
 
 void AircraftManager::Initialise()
 {
-    // get centre point + radius
-    lat = configServer.GetStoredString("latitude").toDouble();
-    lon = configServer.GetStoredString("longitude").toDouble();
-    rad = configServer.GetStoredString("radius").toDouble();
-
-    // configuration
-    const String renderText = configServer.GetStoredString("infotext");
-    const String renderTris = configServer.GetStoredString("triangle");
-    if (!renderText.isEmpty()) displayInfoText = renderText == "true" ? true : false;
-    if (!renderTris.isEmpty()) displayTriangles = renderTris == "true" ? true : false;
-
     // calculate how often we can call OpenSky API before being rate limited
     constexpr int MS_PER_DAY = 24 * 60 * 60 * 1000;
     constexpr int ANONYMOUS_TOKENS_PER_DAY = 400;
     constexpr int AUTHED_TOKENS_PER_DAY = 4000;
     constexpr int TOKEN_BUFFER = 3;
-    const bool hasCredentials = !configServer.GetStoredString("opensky-id").isEmpty()
-                             && !configServer.GetStoredString("opensky-secret").isEmpty();
+
+    const bool hasCredentials = !config.openskyClientId.isEmpty()
+                             && !config.openskyClientSecret.isEmpty();
     const int dailyRequestBudget = (hasCredentials ? AUTHED_TOKENS_PER_DAY : ANONYMOUS_TOKENS_PER_DAY) - TOKEN_BUFFER;
 
     fetchInterval = MS_PER_DAY / dailyRequestBudget;
@@ -54,21 +45,24 @@ void AircraftManager::FetchAircraftData()
 {
     // auth
     const String token = authHandler.GetValidToken(
-        configServer.GetStoredString("opensky-id"),
-        configServer.GetStoredString("opensky-secret")
+        config.openskyClientId,
+        config.openskyClientSecret
     );
 
     std::vector<std::pair<String, String>> headers = {};
     if (!token.isEmpty()) headers.push_back({ "Authorization", "Bearer " + token });
 
+    // expand longitude query span by 1/cos(lat) so the circular radar view is covered East–West
+    const double lonSpan = radar::ComputeLonSpan(config.latitude, config.radius);
+
     // request
     HttpResult result = http.Get(
         "https://opensky-network.org/api/states/all",
         {
-          {"lamin", String(lat - rad)},
-          {"lamax", String(lat + rad)},
-          {"lomin", String(lon - rad)},
-          {"lomax", String(lon + rad)}
+            {"lamin", String(config.latitude - config.radius, 6)},
+            {"lamax", String(config.latitude + config.radius, 6)},
+            {"lomin", String(config.longitude - lonSpan, 6)},
+            {"lomax", String(config.longitude + lonSpan, 6)}
         },
         headers
     );
@@ -100,10 +94,9 @@ void AircraftManager::FetchAircraftData()
             it->second.Update(ac, now);
     }
 
-    // remove any planes that disappeared from the feed
+    // remove any planes that disappeared from the feed (O(N) via timestamp)
     for (auto it = trackedAircraft.begin(); it != trackedAircraft.end(); ) {
-        bool aircraftPresent = std::any_of(aircraft.begin(), aircraft.end(), [&](const Aircraft& ac) { return ac.icao24 == it->first; });
-        if (!aircraftPresent)
+        if (it->second.lastSeen != now)
             it = trackedAircraft.erase(it);
         else
             ++it;
@@ -112,93 +105,39 @@ void AircraftManager::FetchAircraftData()
     xSemaphoreGive(dataMutex);
 }
 
-void AircraftManager::Draw(LGFX_Sprite& backbuffer)
+void AircraftManager::BuildRenderSnapshot(std::vector<AircraftSnapshot>& out, unsigned long now)
 {
-    const bool healthy = fetchHealthy.load();
+    out.clear();
 
-    const uint32_t outerColour = healthy ? lgfx::color888(0, 200, 0) : lgfx::color888(140, 140, 140);
-    const uint32_t midColour   = healthy ? lgfx::color888(0, 64, 0)  : lgfx::color888(64, 64, 64);
-    const uint32_t innerColour = healthy ? lgfx::color888(0, 32, 0)  : lgfx::color888(32, 32, 32);
-    const uint32_t blipColour  = healthy ? lgfx::color888(0, 255, 0) : lgfx::color888(200, 200, 200);
-    const uint32_t textColour  = healthy ? lgfx::color888(0, 128, 0) : lgfx::color888(128, 128, 128);
-
-    DrawRadarCircles(backbuffer, outerColour, midColour, innerColour);
-
-    if (xSemaphoreTake(dataMutex, portMAX_DELAY) != pdTRUE)
+    if (dataMutex == nullptr || xSemaphoreTake(dataMutex, portMAX_DELAY) != pdTRUE)
         return;
 
+    out.reserve(trackedAircraft.size());
+
     for (auto& [icao, tracked] : trackedAircraft) {
-        if (tracked.state.onGround) continue;
+        if (tracked.state.onGround)
+            continue;
 
-        tracked.Tick();
-        auto [predLat, predLon] = tracked.GetDisplayPosition();
-        auto [x, y] = ProjectCoordinateToScreen(predLat, predLon);
+        tracked.Tick(now);
+        auto [predLat, predLon] = tracked.GetDisplayPosition(now);
 
-        if (displayInfoText)
-            DrawAircraftInfo(backbuffer, x, y, tracked, textColour);
+        AircraftSnapshot snap{};
+        snap.lat = predLat;
+        snap.lon = predLon;
+        snap.velocity = tracked.state.velocity;
+        snap.baroAltitude = tracked.state.baroAltitude;
+        snap.headingSin = tracked.headingSin;
+        snap.headingCos = tracked.headingCos;
 
-        if (displayTriangles)
-            DrawAircraftTriangle(backbuffer, x, y, tracked, blipColour);
-        else
-            backbuffer.fillCircle(x, y, 6, blipColour);
+        const char* cs = tracked.state.callsign.c_str();
+        size_t len = std::min(tracked.state.callsign.length(), sizeof(snap.callsign) - 1);
+        while (len > 0 && cs[len - 1] == ' ')
+            --len;
+        std::memcpy(snap.callsign, cs, len);
+        snap.callsign[len] = '\0';
+
+        out.push_back(snap);
     }
 
     xSemaphoreGive(dataMutex);
-}
-
-void AircraftManager::DrawRadarCircles(LGFX_Sprite& backbuffer, uint32_t outerColour, uint32_t midColour, uint32_t innerColour) const
-{
-    constexpr int CENTRE = SCREEN_SIZE_DIV_2 - 1;
-    constexpr int OUTER = SCREEN_SIZE_DIV_2 - 1;
-
-    backbuffer.drawCircle(CENTRE, CENTRE, OUTER, outerColour);
-    backbuffer.drawCircle(CENTRE, CENTRE, (OUTER / 3) * 2, midColour);
-    backbuffer.drawCircle(CENTRE, CENTRE, OUTER / 3, innerColour);
-}
-
-std::pair<int, int> AircraftManager::ProjectCoordinateToScreen(float predLat, float predLon) const
-{
-    const float dLon = predLon - lon;
-    const float dLat = predLat - lat;
-
-    const float normLon = (dLon + rad) / (2.0f * rad);
-    const float normLat = (dLat + rad) / (2.0f * rad);
-
-    const int x = static_cast<int>(normLon * SCREEN_SIZE);
-    const int y = static_cast<int>(SCREEN_SIZE - (normLat * SCREEN_SIZE));
-
-    return { x, y };
-}
-
-void AircraftManager::DrawAircraftInfo(LGFX_Sprite& backbuffer, int x, int y, const TrackedAircraft& tracked, uint32_t textColour) const
-{
-    constexpr int TEXT_SIZE = 2;
-    const int lineHeight = tft.fontHeight() * TEXT_SIZE + 2;
-    const int textOffset = 10;
-
-    backbuffer.setTextSize(TEXT_SIZE);
-    backbuffer.setTextColor(textColour);
-    backbuffer.drawString(tracked.state.callsign, x + textOffset, y + textOffset);
-    backbuffer.drawString(String(tracked.state.velocity) + "m/s", x + textOffset, y + textOffset + lineHeight);
-    backbuffer.drawString(String(tracked.state.baroAltitude) + "m", x + textOffset, y + textOffset + lineHeight * 2);
-}
-
-void AircraftManager::DrawAircraftTriangle(LGFX_Sprite& backbuffer, int x, int y, const TrackedAircraft& tracked, uint32_t colour) const
-{
-    const float dx = std::sin(radians(tracked.state.trueTrack));
-    const float dy = -std::cos(radians(tracked.state.trueTrack));
-    const float px = -dy;
-    const float py = dx;
-
-    constexpr float TRIANGLE_LENGTH = 12.0f;
-    constexpr float TRIANGLE_WIDTH = 6.0f;
-
-    const float tipX = x + dx * TRIANGLE_LENGTH;
-    const float tipY = y + dy * TRIANGLE_LENGTH;
-    const float leftX = x - dx * TRIANGLE_LENGTH * 0.5f + px * TRIANGLE_WIDTH * 0.5f;
-    const float leftY = y - dy * TRIANGLE_LENGTH * 0.5f + py * TRIANGLE_WIDTH * 0.5f;
-    const float rightX = x - dx * TRIANGLE_LENGTH * 0.5f - px * TRIANGLE_WIDTH * 0.5f;
-    const float rightY = y - dy * TRIANGLE_LENGTH * 0.5f - py * TRIANGLE_WIDTH * 0.5f;
-
-    backbuffer.fillTriangle(tipX, tipY, leftX, leftY, rightX, rightY, colour);
 }
