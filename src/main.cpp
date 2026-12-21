@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFiManager.h>
+#include <vector>
 #include "LGFX.h"
 #include "WiFiManagerHelpers.h"
 #include "ApiServer.h"
@@ -14,6 +15,7 @@ constexpr int SCREEN_SIZE = 480;
 LGFX display;
 static LGFX_Sprite sprite(&display);
 static VitruveFigure figure;
+static std::vector<VitruveFigure::DirtyRect> dirtyRects;
 
 WiFiManager wm;
 ApiServer apiServer;
@@ -25,8 +27,8 @@ void setup()
     // Initialise LGFX + screen (TCA9554 expander reset, ST7701 RGB panel init, backlight)
     display.init();
 
-    // Parse the embedded SVG and flatten all geometry (NanoSVG, once). Done
-    // early, before WiFi and the frame buffer take their share of the heap.
+    // Parse the embedded SVG and bake the static backdrop/foreground caches
+    // early, before WiFi takes its share of the internal heap.
     if (!figure.begin())
         Serial.println("SVG parse failed");
 
@@ -50,7 +52,7 @@ void setup()
     // Begin API server once WiFi is up
     apiServer.Initialise();
 
-    // Frame buffer: 480x480 RGB565 (~450 KB), allocated in octal PSRAM.
+    // Off-screen working buffer: 480x480 RGB565 (~450 KB), allocated in octal PSRAM.
     sprite.setColorDepth(16);
     sprite.setPsram(true);
     if (sprite.createSprite(SCREEN_SIZE, SCREEN_SIZE) == nullptr)
@@ -59,6 +61,7 @@ void setup()
         while (true)
             delay(1000);
     }
+    dirtyRects.reserve(VitruveFigure::LIMB_COUNT);
 }
 
 void loop()
@@ -66,7 +69,13 @@ void loop()
     apiServer.HandleClient();
 
     static float t = 0.0f;
+    static uint32_t lastFrameMs = millis();
     static uint32_t frames = 0, started = millis();
+    static uint32_t sumRenderUs = 0, sumPushUs = 0;
+
+    const uint32_t nowMs = millis();
+    const float dt = (nowMs - lastFrameMs) * 0.001f;
+    lastFrameMs = nowMs;
 
     const ApiServer::LimbCommand& cmd = apiServer.GetLimbCommand();
     if (cmd.manualMode)
@@ -76,23 +85,52 @@ void loop()
         figure.setLimbAngle(VitruveFigure::LIMB_RIGHT_ARM, cmd.rightArm);
         figure.setLimbAngle(VitruveFigure::LIMB_LEFT_LEG, cmd.leftLeg);
         figure.setLimbAngle(VitruveFigure::LIMB_RIGHT_LEG, cmd.rightLeg);
+        if (!figure.isDirty())
+        {
+            delay(1);
+            return;
+        }
     }
     else
     {
-        t += 0.045f;
+        t += dt * 1.2f;
         figure.setLimbAngle(VitruveFigure::LIMB_RIGHT_ARM, 28.0f * sinf(t));
         figure.setLimbAngle(VitruveFigure::LIMB_LEFT_ARM, 28.0f * sinf(t + 1.2f));
         figure.setLimbAngle(VitruveFigure::LIMB_RIGHT_LEG, 16.0f * sinf(t + 2.4f));
         figure.setLimbAngle(VitruveFigure::LIMB_LEFT_LEG, 16.0f * sinf(t + 3.6f));
     }
 
-    figure.render(sprite);
-    sprite.pushSprite(0, 0);
+    const uint32_t t0 = micros();
+    figure.render(sprite, dirtyRects);
+    const uint32_t t1 = micros();
+
+    if (!dirtyRects.empty())
+    {
+        display.startWrite();
+        for (const auto& r : dirtyRects)
+        {
+            display.setClipRect(r.x, r.y, r.w, r.h);
+            sprite.pushSprite(0, 0);
+        }
+        display.clearClipRect();
+        display.endWrite();
+    }
+    const uint32_t t2 = micros();
+
+    sumRenderUs += (t1 - t0);
+    sumPushUs += (t2 - t1);
 
     if (++frames == 100)
     {
-        Serial.printf("avg frame: %.1f ms\n", (millis() - started) / 100.0f);
+        Serial.printf("avg frame: %.1f ms (render: %.1f ms, push: %.1f ms) | freeHeap=%u freePsram=%u\n",
+                      (millis() - started) / 100.0f,
+                      sumRenderUs / 100000.0f,
+                      sumPushUs / 100000.0f,
+                      ESP.getFreeHeap(),
+                      ESP.getFreePsram());
         frames = 0;
+        sumRenderUs = 0;
+        sumPushUs = 0;
         started = millis();
     }
 }

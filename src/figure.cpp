@@ -19,9 +19,10 @@ constexpr float kScale = static_cast<float>(kScreenSize) / 800.0f; // viewBox ->
 constexpr float kFlatTol = 0.8f;                                   // bezier flatness, viewBox units (~0.48 px)
 constexpr float kMinStrokeRadius = 0.6f;                           // minimum stroke half-width, screen px
 
-// Intermediate flattened polyline in viewBox coordinates. `id` is the shape's
-// own id or, when it has none, the id of its enclosing group (NanoSVG inherits
-// group ids) — that is how limb shapes are recognised.
+constexpr uint16_t kWhiteRaw = 0xFFFFu;
+constexpr uint16_t kTranspKey565 = 0xF81Fu; // TFT_MAGENTA
+constexpr uint16_t kTranspKeyRaw = static_cast<uint16_t>((kTranspKey565 >> 8) | (kTranspKey565 << 8));
+
 struct FlatPoly
 {
     char id[64];
@@ -32,9 +33,33 @@ struct FlatPoly
     std::vector<float> xy;
 };
 
+struct StaticPoly
+{
+    bool fill;
+    bool closed;
+    uint16_t color;
+    float radius;
+    std::vector<int32_t> xy;
+};
+
+static inline uint16_t swap16(uint16_t v)
+{
+    return __builtin_bswap16(v);
+}
+
+// Fast 5-bit alpha blend of unswapped RGB565 foreground over byte-swapped
+// RGB565 background pixel (rgb565_2Byte layout used by LovyanGFX).
+static inline uint16_t blend565Swapped(uint16_t bgRaw, uint32_t fgRB, uint32_t fgG, uint32_t a)
+{
+    const uint16_t bg = swap16(bgRaw);
+    const uint32_t ia = 32u - a;
+    const uint32_t rb = (((bg & 0xF81Fu) * ia + fgRB * a) >> 5) & 0xF81Fu;
+    const uint32_t g  = (((bg & 0x07E0u) * ia + fgG  * a) >> 5) & 0x07E0u;
+    return swap16(static_cast<uint16_t>(rb | g));
+}
+
 // NanoSVG packs paint colors as 0xAABBGGRR; alpha comes from fill/stroke
-// opacity. Blend against the white canvas (group opacities are already
-// folded into shape->opacity by NanoSVG's attribute stack).
+// opacity. Blend against the white canvas.
 uint16_t toColor565(uint32_t abgr, float opacity)
 {
     const float a = ((abgr >> 24) & 0xFF) / 255.0f * opacity;
@@ -92,6 +117,8 @@ void collectShapes(const NSVGimage* img, std::vector<FlatPoly>& out)
     {
         if (!(shape->flags & NSVG_FLAGS_VISIBLE) || shape->opacity <= 0.0f)
             continue;
+        if (strcmp(shape->id, "canvas-background") == 0)
+            continue;
         const bool doFill = shape->fill.type == NSVG_PAINT_COLOR && (shape->fill.color >> 24) > 0;
         const bool doStroke = shape->stroke.type == NSVG_PAINT_COLOR &&
                               (shape->stroke.color >> 24) > 0 && shape->strokeWidth > 0.0f;
@@ -107,7 +134,7 @@ void collectShapes(const NSVGimage* img, std::vector<FlatPoly>& out)
             if (doFill)
             {
                 FlatPoly p{{}, true, true, toColor565(shape->fill.color, shape->opacity), 0.0f, pts};
-                strncpy(p.id, shape->id, sizeof(p.id) - 1);
+                snprintf(p.id, sizeof(p.id), "%s", shape->id);
                 out.push_back(std::move(p));
             }
             if (doStroke)
@@ -115,16 +142,13 @@ void collectShapes(const NSVGimage* img, std::vector<FlatPoly>& out)
                 const float r = std::max(kMinStrokeRadius, shape->strokeWidth * kScale * 0.5f);
                 FlatPoly p{{}, false, path->closed != 0,
                            toColor565(shape->stroke.color, shape->opacity), r, pts};
-                strncpy(p.id, shape->id, sizeof(p.id) - 1);
+                snprintf(p.id, sizeof(p.id), "%s", shape->id);
                 out.push_back(std::move(p));
             }
         }
     }
 }
 
-// Reads the data-pivot="x,y" attribute of the <g id="..."> element straight
-// from the embedded document (NanoSVG drops data-* attributes). Read-only:
-// the string lives in flash, no copy is needed.
 void findPivot(const char* svg, const char* id, float& px, float& py)
 {
     px = 400.0f;
@@ -146,8 +170,94 @@ void findPivot(const char* svg, const char* id, float& px, float& py)
 
 NSVGimage* parseDoc(std::string& doc)
 {
-    // nsvgParse() rewrites the input buffer while parsing.
     return nsvgParse(doc.data(), "px", 96.0f);
+}
+
+// High-quality scanline fill used once at boot when baking static caches.
+void bakeFillScanline(lgfx::LGFX_Sprite& target, const int32_t* xy, size_t count,
+                      int32_t offX, int32_t offY, uint16_t color,
+                      std::vector<int32_t>& crossings,
+                      uint8_t* maskBuf, int32_t maskW, int32_t maskH)
+{
+    int32_t minY = xy[1] - offY, maxY = minY;
+    for (size_t i = 1; i < count; ++i)
+    {
+        const int32_t vy = xy[i * 2 + 1] - offY;
+        if (vy < minY) minY = vy;
+        if (vy > maxY) maxY = vy;
+    }
+    minY = std::max<int32_t>(minY, 0);
+    maxY = std::min<int32_t>(maxY, target.height() - 1);
+
+    for (int32_t y = minY; y <= maxY; ++y)
+    {
+        crossings.clear();
+        for (size_t i = 0, j = count - 1; i < count; j = i++)
+        {
+            const int32_t y0 = xy[j * 2 + 1] - offY;
+            const int32_t y1 = xy[i * 2 + 1] - offY;
+            if ((y0 <= y) != (y1 <= y))
+            {
+                const int32_t x0 = xy[j * 2] - offX;
+                const int32_t x1 = xy[i * 2] - offX;
+                crossings.push_back(x0 + (int32_t)(((int64_t)(y - y0) * (x1 - x0)) / (y1 - y0)));
+            }
+        }
+        std::sort(crossings.begin(), crossings.end());
+        for (size_t k = 0; k + 1 < crossings.size(); k += 2)
+        {
+            const int32_t x0 = std::max<int32_t>(crossings[k], 0);
+            const int32_t x1 = std::min<int32_t>(crossings[k + 1], target.width() - 1);
+            if (x1 >= x0)
+            {
+                target.drawFastHLine(x0, y, x1 - x0 + 1, color);
+                if (maskBuf && y >= 0 && y < maskH)
+                    memset(maskBuf + y * maskW + x0, 1, (size_t)(x1 - x0 + 1));
+            }
+        }
+    }
+}
+
+void bakePoly(lgfx::LGFX_Sprite& target, const StaticPoly& p,
+              int32_t offX, int32_t offY, std::vector<int32_t>& crossings,
+              uint8_t* maskBuf = nullptr, int32_t maskW = 0, int32_t maskH = 0)
+{
+    const size_t count = p.xy.size() / 2;
+    if (count < 2)
+        return;
+    if (p.fill)
+    {
+        bakeFillScanline(target, p.xy.data(), count, offX, offY, p.color,
+                         crossings, maskBuf, maskW, maskH);
+        return;
+    }
+    const int32_t* pts = p.xy.data();
+    for (size_t i = 0; i + 1 < count; ++i, pts += 2)
+        target.drawWideLine(pts[0] - offX, pts[1] - offY,
+                            pts[2] - offX, pts[3] - offY, p.radius, p.color);
+    if (p.closed && count > 2)
+        target.drawWideLine(pts[0] - offX, pts[1] - offY,
+                            p.xy[0] - offX, p.xy[1] - offY, p.radius, p.color);
+}
+
+static bool rectsOverlap(const VitruveFigure::DirtyRect& a, const VitruveFigure::DirtyRect& b)
+{
+    if (a.empty() || b.empty())
+        return false;
+    return a.x < (b.x + b.w) && (a.x + a.w) > b.x &&
+           a.y < (b.y + b.h) && (a.y + a.h) > b.y;
+}
+
+static VitruveFigure::DirtyRect unionRect(const VitruveFigure::DirtyRect& a,
+                                          const VitruveFigure::DirtyRect& b)
+{
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    const int16_t x0 = std::min(a.x, b.x);
+    const int16_t y0 = std::min(a.y, b.y);
+    const int16_t x1 = std::max<int16_t>(a.x + a.w, b.x + b.w);
+    const int16_t y1 = std::max<int16_t>(a.y + a.h, b.y + b.h);
+    return {x0, y0, (int16_t)(x1 - x0), (int16_t)(y1 - y0)};
 }
 } // namespace
 
@@ -157,13 +267,9 @@ bool VitruveFigure::begin()
         "right-arm", "left-arm", "right-leg", "left-leg",
     };
 
-    // Limb pivots live in data-pivot attributes that NanoSVG drops.
     for (int i = 0; i < LIMB_COUNT; ++i)
         findPivot(vitruve_svg, kLimbIds[i], limbs_[i].pivotX, limbs_[i].pivotY);
 
-    // Parse the whole document in a single pass. Cutting the limb groups out
-    // and running five separate parses used to fragment the heap until the
-    // later parsers could no longer allocate.
     std::string doc(vitruve_svg);
     NSVGimage* img = parseDoc(doc);
     if (!img)
@@ -171,9 +277,13 @@ bool VitruveFigure::begin()
     std::vector<FlatPoly> polys;
     collectShapes(img, polys);
     nsvgDelete(img);
+    doc.clear();
+    doc.shrink_to_fit();
 
-    // Bucket the limb groups' shapes (base pose at 0 deg) per limb so each can
-    // be re-rotated around its pivot at runtime; the rest is static geometry.
+    std::vector<StaticPoly> bgPolys;
+    std::vector<StaticPoly> fgPolys;
+    bool seenLimb = false;
+
     for (FlatPoly& p : polys)
     {
         int limb = -1;
@@ -187,6 +297,7 @@ bool VitruveFigure::begin()
         }
         if (limb >= 0)
         {
+            seenLimb = true;
             limbs_[limb].polys.push_back(
                 LimbPoly{p.fill, p.closed, p.color, p.radius, std::move(p.xy)});
         }
@@ -196,107 +307,431 @@ bool VitruveFigure::begin()
             sp.xy.reserve(p.xy.size());
             for (float v : p.xy)
                 sp.xy.push_back((int32_t)lroundf(v * kScale));
-            staticPolys_.push_back(std::move(sp));
+            if (!seenLimb)
+                bgPolys.push_back(std::move(sp));
+            else
+                fgPolys.push_back(std::move(sp));
         }
     }
+    polys.clear();
+    polys.shrink_to_fit();
 
     for (int i = 0; i < LIMB_COUNT; ++i)
     {
         if (limbs_[i].polys.empty())
             Serial.printf("vitruve: no geometry found for limb '%s'\n", kLimbIds[i]);
     }
+
+    // 1. Bake static backdrop (white + Vitruvian circle) once in PSRAM.
+    bgSprite_.setColorDepth(16);
+    bgSprite_.setPsram(true);
+    if (bgSprite_.createSprite(kScreenSize, kScreenSize) == nullptr)
+    {
+        Serial.println("vitruve: failed to allocate backdrop sprite");
+        return false;
+    }
+    bgSprite_.fillSprite(TFT_WHITE);
+    for (const StaticPoly& p : bgPolys)
+        bakePoly(bgSprite_, p, 0, 0, crossings_);
+
+    // 2. Bake static foreground (torso + head) once into a tight internal-SRAM
+    // sprite with clean white-blended AA edges and chroma-key transparency.
+    if (!fgPolys.empty())
+    {
+        int32_t minX = kScreenSize, minY = kScreenSize, maxX = 0, maxY = 0;
+        for (const StaticPoly& p : fgPolys)
+        {
+            for (size_t i = 0; i + 1 < p.xy.size(); i += 2)
+            {
+                minX = std::min(minX, p.xy[i]);
+                maxX = std::max(maxX, p.xy[i]);
+                minY = std::min(minY, p.xy[i + 1]);
+                maxY = std::max(maxY, p.xy[i + 1]);
+            }
+        }
+        constexpr int32_t kPad = 3;
+        minX = std::max<int32_t>(0, minX - kPad);
+        minY = std::max<int32_t>(0, minY - kPad);
+        maxX = std::min<int32_t>(kScreenSize - 1, maxX + kPad);
+        maxY = std::min<int32_t>(kScreenSize - 1, maxY + kPad);
+
+        fgX_ = (int16_t)minX;
+        fgY_ = (int16_t)minY;
+        fgW_ = (int16_t)(maxX - minX + 1);
+        fgH_ = (int16_t)(maxY - minY + 1);
+
+        fgSprite_.setColorDepth(16);
+        fgSprite_.setPsram(false); // keep ~40 KB overlay in fast internal SRAM
+        if (fgSprite_.createSprite(fgW_, fgH_) == nullptr)
+        {
+            // Fallback to PSRAM if internal SRAM is fragmented
+            fgSprite_.setPsram(true);
+            if (fgSprite_.createSprite(fgW_, fgH_) == nullptr)
+            {
+                Serial.println("vitruve: failed to allocate foreground sprite");
+                return false;
+            }
+        }
+
+        fgSprite_.fillSprite(TFT_WHITE);
+        std::vector<uint8_t> fillMask((size_t)fgW_ * (size_t)fgH_, 0);
+        for (const StaticPoly& p : fgPolys)
+            bakePoly(fgSprite_, p, fgX_, fgY_, crossings_, fillMask.data(), fgW_, fgH_);
+
+        // Convert untouched white pixels outside the torso/head fill mask to
+        // chroma-key transparent, preserving pure white-blended AA ink edges,
+        // and record each row's tight opaque [x0, x1] span to speed up blitting.
+        uint16_t* fgBuf = (uint16_t*)fgSprite_.getBuffer();
+        fgSpans_.resize((size_t)fgH_);
+        for (int32_t row = 0; row < fgH_; ++row)
+        {
+            uint16_t* rbuf = fgBuf + row * fgW_;
+            const uint8_t* rmask = fillMask.data() + row * fgW_;
+            int16_t x0 = fgW_, x1 = -1;
+            for (int32_t col = 0; col < fgW_; ++col)
+            {
+                if (rbuf[col] == kWhiteRaw && rmask[col] == 0)
+                {
+                    rbuf[col] = kTranspKeyRaw;
+                }
+                else
+                {
+                    if (col < x0) x0 = (int16_t)col;
+                    if (col > x1) x1 = (int16_t)col;
+                }
+            }
+            fgSpans_[row] = {x0, x1};
+        }
+    }
+
+    initialized_ = false;
+    dirty_ = true;
     return true;
 }
 
 void VitruveFigure::setLimbAngle(LimbId limb, float degrees)
 {
-    limbs_[limb].angle = degrees;
+    if (limbs_[limb].angle != degrees)
+    {
+        limbs_[limb].angle = degrees;
+        dirty_ = true;
+    }
 }
 
-void VitruveFigure::render(lgfx::LGFX_Sprite& target)
+void VitruveFigure::restoreRect(uint16_t* dst, const uint16_t* src, const DirtyRect& r)
 {
-    target.fillSprite(TFT_WHITE);
-
-    for (const StaticPoly& p : staticPolys_)
-        drawPoly(target, p.xy.data(), p.xy.size() / 2, p.fill, p.closed, p.color, p.radius);
-
-    for (const Limb& limb : limbs_)
+    if (r.empty())
+        return;
+    const size_t rowBytes = (size_t)r.w * sizeof(uint16_t);
+    for (int32_t y = r.y; y < r.y + r.h; ++y)
     {
-        if (limb.polys.empty())
+        const size_t off = (size_t)y * kScreenSize + (size_t)r.x;
+        memcpy(dst + off, src + off, rowBytes);
+    }
+}
+
+void VitruveFigure::blitForeground(uint16_t* dst)
+{
+    if (fgW_ <= 0 || fgH_ <= 0)
+        return;
+    const uint16_t* src = (const uint16_t*)fgSprite_.getBuffer();
+    for (int32_t row = 0; row < fgH_; ++row)
+    {
+        const RowSpan span = fgSpans_[row];
+        if (span.x1 < span.x0)
             continue;
-        const float rad = limb.angle * (float)M_PI / 180.0f;
-        const float cs = cosf(rad), sn = sinf(rad);
-        for (const LimbPoly& p : limb.polys)
+        const uint16_t* s = src + row * fgW_;
+        uint16_t* d = dst + (fgY_ + row) * kScreenSize + fgX_;
+        for (int32_t col = span.x0; col <= span.x1; ++col)
         {
-            const size_t n = p.xy.size() / 2;
-            scratch_.resize(n * 2);
-            for (size_t i = 0; i < n; ++i)
-            {
-                const float dx = p.xy[i * 2] - limb.pivotX;
-                const float dy = p.xy[i * 2 + 1] - limb.pivotY;
-                scratch_[i * 2] = (int32_t)lroundf((dx * cs - dy * sn + limb.pivotX) * kScale);
-                scratch_[i * 2 + 1] = (int32_t)lroundf((dx * sn + dy * cs + limb.pivotY) * kScale);
-            }
-            drawPoly(target, scratch_.data(), n, p.fill, p.closed, p.color, p.radius);
+            const uint16_t px = s[col];
+            if (px != kTranspKeyRaw)
+                d[col] = px;
         }
     }
 }
 
-void VitruveFigure::drawPoly(lgfx::LGFX_Sprite& target, const int32_t* xy, size_t count,
-                             bool fill, bool closed, uint16_t color, float radius)
+void VitruveFigure::render(lgfx::LGFX_Sprite& target, std::vector<DirtyRect>& outDirty)
+{
+    outDirty.clear();
+    if (initialized_ && !dirty_)
+        return;
+
+    uint16_t* dst = (uint16_t*)target.getBuffer();
+    const uint16_t* bg = (const uint16_t*)bgSprite_.getBuffer();
+    const int32_t bufW = target.width();
+    const int32_t bufH = target.height();
+
+    bool redrawLimb[LIMB_COUNT] = {false, false, false, false};
+
+    if (!initialized_)
+    {
+        memcpy(dst, bg, (size_t)bufW * (size_t)bufH * sizeof(uint16_t));
+        for (int i = 0; i < LIMB_COUNT; ++i)
+            redrawLimb[i] = true;
+    }
+    else
+    {
+        // 1. Identify limbs whose angle changed and restore their previous
+        //    bounding boxes from the clean static backdrop.
+        for (int i = 0; i < LIMB_COUNT; ++i)
+        {
+            if (limbs_[i].angle != limbs_[i].renderedAngle)
+            {
+                redrawLimb[i] = true;
+                restoreRect(dst, bg, limbs_[i].prevBounds);
+            }
+        }
+        // 2. If a restored rect overlapped a stationary limb, redraw that limb too.
+        for (int i = 0; i < LIMB_COUNT; ++i)
+        {
+            if (!redrawLimb[i])
+                continue;
+            for (int j = 0; j < LIMB_COUNT; ++j)
+            {
+                if (!redrawLimb[j] && rectsOverlap(limbs_[i].prevBounds, limbs_[j].prevBounds))
+                    redrawLimb[j] = true;
+            }
+        }
+    }
+
+    // 3. Rotate and rasterize active limbs directly into the RGB565 buffer.
+    for (int idx = 0; idx < LIMB_COUNT; ++idx)
+    {
+        Limb& limb = limbs_[idx];
+        if (!redrawLimb[idx] || limb.polys.empty())
+            continue;
+
+        const float rad = limb.angle * (float)M_PI / 180.0f;
+        const float cs = cosf(rad) * kScale;
+        const float sn = sinf(rad) * kScale;
+        const float pvx = limb.pivotX;
+        const float pvy = limb.pivotY;
+        const float ox = pvx * kScale + 0.5f;
+        const float oy = pvy * kScale + 0.5f;
+
+        int32_t minX = bufW, minY = bufH, maxX = -1, maxY = -1;
+
+        for (const LimbPoly& p : limb.polys)
+        {
+            const size_t n = p.xy.size() / 2;
+            scratch_.resize(n * 2);
+            const float* srcXY = p.xy.data();
+            int32_t* dstXY = scratch_.data();
+            for (size_t i = 0; i < n; ++i)
+            {
+                const float dx = srcXY[i * 2] - pvx;
+                const float dy = srcXY[i * 2 + 1] - pvy;
+                const int32_t sx = (int32_t)(dx * cs - dy * sn + ox);
+                const int32_t sy = (int32_t)(dx * sn + dy * cs + oy);
+                dstXY[i * 2] = sx;
+                dstXY[i * 2 + 1] = sy;
+                if (sx < minX) minX = sx;
+                if (sx > maxX) maxX = sx;
+                if (sy < minY) minY = sy;
+                if (sy > maxY) maxY = sy;
+            }
+            drawPolyFast(dst, bufW, bufH, dstXY, n, p.fill, p.closed, p.color);
+        }
+
+        DirtyRect currBounds{};
+        if (maxX >= minX && maxY >= minY)
+        {
+            constexpr int32_t kPad = 2;
+            const int32_t x0 = std::max<int32_t>(0, minX - kPad);
+            const int32_t y0 = std::max<int32_t>(0, minY - kPad);
+            const int32_t x1 = std::min<int32_t>(bufW - 1, maxX + kPad);
+            const int32_t y1 = std::min<int32_t>(bufH - 1, maxY + kPad);
+            currBounds = {(int16_t)x0, (int16_t)y0, (int16_t)(x1 - x0 + 1), (int16_t)(y1 - y0 + 1)};
+        }
+
+        if (initialized_)
+        {
+            const DirtyRect u = unionRect(limb.prevBounds, currBounds);
+            if (!u.empty())
+                outDirty.push_back(u);
+        }
+
+        limb.prevBounds = currBounds;
+        limb.renderedAngle = limb.angle;
+    }
+
+    // 4. Composite cached torso + head overlay on top of limb joints.
+    blitForeground(dst);
+
+    if (!initialized_)
+    {
+        outDirty.push_back({0, 0, (int16_t)bufW, (int16_t)bufH});
+        initialized_ = true;
+    }
+
+    dirty_ = false;
+}
+
+void VitruveFigure::drawPolyFast(uint16_t* buf, int32_t bufW, int32_t bufH,
+                                 const int32_t* xy, size_t count,
+                                 bool fill, bool closed, uint16_t color565)
 {
     if (count < 2)
         return;
     if (fill)
     {
-        fillScanline(target, xy, count, color);
+        fillScanlineFast(buf, bufW, bufH, xy, count, color565);
         return;
     }
     const int32_t* p = xy;
     for (size_t i = 0; i + 1 < count; ++i, p += 2)
-        target.drawWideLine(p[0], p[1], p[2], p[3], radius, color);
+        drawWuLine565(buf, bufW, bufH, p[0], p[1], p[2], p[3], color565);
     if (closed && count > 2)
-        target.drawWideLine(p[0], p[1], xy[0], xy[1], radius, color);
-    // Plug the joints of thick polylines.
-    if (radius >= 1.0f)
-    {
-        const int32_t r = (int32_t)(radius + 0.5f);
-        for (size_t i = 0; i < count; ++i)
-            target.fillCircle(xy[i * 2], xy[i * 2 + 1], r, color);
-    }
+        drawWuLine565(buf, bufW, bufH, p[0], p[1], xy[0], xy[1], color565);
 }
 
-// Even-odd scanline fill; LovyanGFX 1.2.x has no fillPolygon.
-void VitruveFigure::fillScanline(lgfx::LGFX_Sprite& target, const int32_t* xy, size_t count,
-                                 uint16_t color)
+void VitruveFigure::fillScanlineFast(uint16_t* buf, int32_t bufW, int32_t bufH,
+                                     const int32_t* xy, size_t count, uint16_t color565)
 {
-    int32_t minY = xy[1], maxY = xy[1];
-    for (size_t i = 1; i < count; ++i)
+    struct Edge
     {
-        minY = std::min(minY, xy[i * 2 + 1]);
-        maxY = std::max(maxY, xy[i * 2 + 1]);
+        int32_t yMin;
+        int32_t yMax;
+        int32_t xFp16;
+        int32_t dxFp16;
+    };
+
+    // Build compact non-horizontal edge list once (1 division per edge, not per scanline).
+    static std::vector<Edge> edges;
+    edges.clear();
+    int32_t minY = bufH, maxY = -1;
+
+    for (size_t i = 0, j = count - 1; i < count; j = i++)
+    {
+        int32_t x0 = xy[j * 2], y0 = xy[j * 2 + 1];
+        int32_t x1 = xy[i * 2], y1 = xy[i * 2 + 1];
+        if (y0 == y1)
+            continue;
+        if (y0 > y1)
+        {
+            std::swap(x0, x1);
+            std::swap(y0, y1);
+        }
+        if (y1 <= 0 || y0 >= bufH)
+            continue;
+        const int32_t dxFp16 = ((x1 - x0) << 16) / (y1 - y0);
+        int32_t xStart = x0 << 16;
+        int32_t yStart = y0;
+        if (yStart < 0)
+        {
+            xStart += dxFp16 * (-yStart);
+            yStart = 0;
+        }
+        const int32_t yEnd = std::min(y1, bufH);
+        if (yStart < minY) minY = yStart;
+        if (yEnd - 1 > maxY) maxY = yEnd - 1;
+        edges.push_back({yStart, yEnd, xStart, dxFp16});
     }
-    minY = std::max(minY, (int32_t)0);
-    maxY = std::min(maxY, (int32_t)(target.height() - 1));
+
+    if (edges.empty() || minY > maxY)
+        return;
+
+    const uint16_t rawColor = swap16(color565);
 
     for (int32_t y = minY; y <= maxY; ++y)
     {
         crossings_.clear();
-        for (size_t i = 0, j = count - 1; i < count; j = i++)
+        for (const Edge& e : edges)
         {
-            const int32_t y0 = xy[j * 2 + 1], y1 = xy[i * 2 + 1];
-            if ((y0 <= y) != (y1 <= y))
-            {
-                const int32_t x0 = xy[j * 2], x1 = xy[i * 2];
-                crossings_.push_back(x0 + (int32_t)(((int64_t)(y - y0) * (x1 - x0)) / (y1 - y0)));
-            }
+            if (y >= e.yMin && y < e.yMax)
+                crossings_.push_back((e.xFp16 + e.dxFp16 * (y - e.yMin)) >> 16);
         }
         std::sort(crossings_.begin(), crossings_.end());
+        uint16_t* row = buf + y * bufW;
         for (size_t k = 0; k + 1 < crossings_.size(); k += 2)
         {
-            const int32_t w = crossings_[k + 1] - crossings_[k] + 1;
-            if (w > 0)
-                target.drawFastHLine(crossings_[k], y, w, color);
+            const int32_t x0 = std::max<int32_t>(crossings_[k], 0);
+            const int32_t x1 = std::min<int32_t>(crossings_[k + 1], bufW - 1);
+            if (x1 < x0)
+                continue;
+            const int32_t w = x1 - x0 + 1;
+            if (rawColor == 0xFFFFu)
+            {
+                memset(row + x0, 0xFF, (size_t)w * sizeof(uint16_t));
+            }
+            else
+            {
+                uint16_t* dst = row + x0;
+                for (int32_t i = 0; i < w; ++i)
+                    dst[i] = rawColor;
+            }
+        }
+    }
+}
+
+// Fast fixed-point (16.16) Xiaolin Wu anti-aliased line renderer directly on
+// LovyanGFX's byte-swapped RGB565 buffer.
+void VitruveFigure::drawWuLine565(uint16_t* buf, int32_t bufW, int32_t bufH,
+                                  int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                  uint16_t color565)
+{
+    const uint16_t rawColor = swap16(color565);
+    const uint32_t fgRB = color565 & 0xF81Fu;
+    const uint32_t fgG  = color565 & 0x07E0u;
+
+    auto plot = [&](int32_t x, int32_t y, uint32_t a) {
+        if ((uint32_t)x >= (uint32_t)bufW || (uint32_t)y >= (uint32_t)bufH || a == 0)
+            return;
+        uint16_t& px = buf[y * bufW + x];
+        if (a >= 31)
+            px = rawColor;
+        else
+            px = blend565Swapped(px, fgRB, fgG, a);
+    };
+
+    int32_t dx = x1 - x0;
+    int32_t dy = y1 - y0;
+
+    if (dx == 0 && dy == 0)
+    {
+        plot(x0, y0, 32);
+        return;
+    }
+
+    if (abs(dx) >= abs(dy))
+    {
+        if (x0 > x1)
+        {
+            std::swap(x0, x1);
+            std::swap(y0, y1);
+            dx = -dx;
+            dy = -dy;
+        }
+        const int32_t grad = (dy << 16) / dx;
+        int32_t yf = y0 << 16;
+        for (int32_t x = x0; x <= x1; ++x)
+        {
+            const int32_t yi = yf >> 16;
+            const uint32_t frac = (uint32_t)((yf >> 11) & 31); // 0..31
+            plot(x, yi, 32u - frac);
+            plot(x, yi + 1, frac);
+            yf += grad;
+        }
+    }
+    else
+    {
+        if (y0 > y1)
+        {
+            std::swap(x0, x1);
+            std::swap(y0, y1);
+            dx = -dx;
+            dy = -dy;
+        }
+        const int32_t grad = (dx << 16) / dy;
+        int32_t xf = x0 << 16;
+        for (int32_t y = y0; y <= y1; ++y)
+        {
+            const int32_t xi = xf >> 16;
+            const uint32_t frac = (uint32_t)((xf >> 11) & 31); // 0..31
+            plot(xi, y, 32u - frac);
+            plot(xi + 1, y, frac);
+            xf += grad;
         }
     }
 }
