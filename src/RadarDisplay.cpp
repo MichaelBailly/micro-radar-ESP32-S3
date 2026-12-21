@@ -27,16 +27,40 @@ namespace
             sprite.fillCircle(x, y, r, colour);
         }
 
+        void FillRoundRect(int x, int y, int w, int h, int r, uint16_t colour)
+        {
+            sprite.fillRoundRect(x, y, w, h, r, colour);
+        }
+
+        void DrawRoundRect(int x, int y, int w, int h, int r, uint16_t colour)
+        {
+            sprite.drawRoundRect(x, y, w, h, r, colour);
+        }
+
         void SetTextColor(uint16_t colour)
         {
             sprite.setTextColor(colour);
         }
 
+        void SetTextSize(int size)
+        {
+            sprite.setTextSize(static_cast<float>(size));
+        }
+
         void SetTextAlign(radar::TextAlign align)
         {
-            sprite.setTextDatum(align == radar::TextAlign::TopRight
-                ? textdatum_t::top_right
-                : textdatum_t::top_left);
+            switch (align) {
+                case radar::TextAlign::TopRight:
+                    sprite.setTextDatum(textdatum_t::top_right);
+                    break;
+                case radar::TextAlign::TopCenter:
+                    sprite.setTextDatum(textdatum_t::top_center);
+                    break;
+                case radar::TextAlign::TopLeft:
+                default:
+                    sprite.setTextDatum(textdatum_t::top_left);
+                    break;
+            }
         }
 
         void DrawText(const char* text, int x, int y)
@@ -91,12 +115,35 @@ void RadarDisplay::ShowSetupApScreen(const char* apName)
     tft.drawCenterString(apName, SCREEN_SIZE / 2, SCREEN_SIZE / 2 + lineHeight);
 }
 
+bool RadarDisplay::ReadTouch(int& x, int& y)
+{
+    int32_t tx = 0;
+    int32_t ty = 0;
+    if (!tft.getTouch(&tx, &ty))
+        return false;
+
+    x = static_cast<int>(tx);
+    y = static_cast<int>(ty);
+    return true;
+}
+
 void RadarDisplay::RenderFrame(
     const radar::RadarViewConfig& config,
     const std::vector<radar::AircraftSnapshot>& aircraft,
     bool fetchHealthy,
     unsigned long now)
 {
+    backbuffer.setTextSize(2);
     SpriteCanvas canvas{ backbuffer };
     radar::RenderRadarFrame(canvas, config, aircraft, fetchHealthy, now, infoLineHeight);
+}
+
+void RadarDisplay::RenderPlaneCard(
+    const radar::RadarViewConfig& config,
+    const radar::AircraftSnapshot& aircraft,
+    bool fetchHealthy,
+    bool signalLost)
+{
+    SpriteCanvas canvas{ backbuffer };
+    radar::RenderPlaneCard(canvas, config, aircraft, fetchHealthy, signalLost);
 }

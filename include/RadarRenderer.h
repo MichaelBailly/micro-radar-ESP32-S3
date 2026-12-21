@@ -18,9 +18,11 @@ namespace radar
     constexpr int SWEEP_SEGMENTS = 24;
     constexpr int TRAIL_MAX_BRIGHTNESS = 128;
     constexpr int LEAD_BRIGHTNESS = 200;
+    constexpr int AIRCRAFT_TAP_RADIUS_PX = 36;
 
     enum class TextAlign : uint8_t {
         TopLeft,
+        TopCenter,
         TopRight
     };
 
@@ -34,13 +36,22 @@ namespace radar
     };
 
     struct AircraftSnapshot {
-        float lat;
-        float lon;
-        float velocity;
-        float baroAltitude;
-        float headingSin;
-        float headingCos;
-        char callsign[12];
+        float lat = 0.0f;
+        float lon = 0.0f;
+        float velocity = 0.0f;
+        float baroAltitude = 0.0f;
+        float geoAltitude = 0.0f;
+        float trueTrack = 0.0f;
+        float verticalRate = 0.0f;
+        float headingSin = 0.0f;
+        float headingCos = 1.0f;
+        int category = 0;
+        int positionSource = 0;
+        bool spi = false;
+        char icao24[8] = {};
+        char callsign[12] = {};
+        char originCountry[32] = {};
+        char squawk[8] = {};
     };
 
     struct Palette {
@@ -119,6 +130,39 @@ namespace radar
         const int dx = x - CENTRE;
         const int dy = y - CENTRE;
         return (dx * dx + dy * dy) <= (OUTER_RADIUS * OUTER_RADIUS);
+    }
+
+    inline int FindTappedAircraft(
+        int tapX,
+        int tapY,
+        const RadarViewConfig& config,
+        const std::vector<AircraftSnapshot>& aircraft,
+        int hitRadiusPx = AIRCRAFT_TAP_RADIUS_PX)
+    {
+        if (aircraft.empty() || hitRadiusPx <= 0)
+            return -1;
+
+        const float cosRefLat = static_cast<float>(ComputeCosRefLat(config.latitude));
+        const int maxDistSq = hitRadiusPx * hitRadiusPx;
+
+        int bestIdx = -1;
+        int bestDistSq = maxDistSq + 1;
+
+        for (size_t i = 0; i < aircraft.size(); ++i) {
+            auto [x, y] = ProjectCoordinateToScreen(aircraft[i].lat, aircraft[i].lon, config, cosRefLat);
+            if (!IsInsideRadar(x, y))
+                continue;
+
+            const int dx = tapX - x;
+            const int dy = tapY - y;
+            const int distSq = dx * dx + dy * dy;
+            if (distSq <= maxDistSq && distSq < bestDistSq) {
+                bestDistSq = distSq;
+                bestIdx = static_cast<int>(i);
+            }
+        }
+
+        return bestIdx;
     }
 
     inline LabelPlacement ComputeLabelPlacement(int x, int y, int infoLineHeight)

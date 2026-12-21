@@ -26,6 +26,7 @@ OpenSkyAuthTokenHandler authHandler(http);
 AircraftManager aircraftManager(radarConfig, authHandler, http);
 
 std::vector<AircraftSnapshot> renderSnapshot;
+radar::PlaneCardController planeCardController;
 TickType_t lastFrameWake = 0;
 
 void setup()
@@ -64,7 +65,22 @@ void loop()
 {
     const unsigned long now = millis();
     aircraftManager.BuildRenderSnapshot(renderSnapshot, now);
-    display.RenderFrame(radarConfig, renderSnapshot, aircraftManager.IsFetchHealthy(), now);
+
+    int touchX = 0;
+    int touchY = 0;
+    const bool touchDown = display.ReadTouch(touchX, touchY);
+    planeCardController.Update(touchDown, touchX, touchY, radarConfig, renderSnapshot, now);
+
+    if (planeCardController.IsCardOpen()) {
+        display.RenderPlaneCard(
+            radarConfig,
+            planeCardController.SelectedAircraft(),
+            aircraftManager.IsFetchHealthy(),
+            planeCardController.IsSignalLost()
+        );
+    } else {
+        display.RenderFrame(radarConfig, renderSnapshot, aircraftManager.IsFetchHealthy(), now);
+    }
 
     vTaskDelayUntil(&lastFrameWake, FRAME_INTERVAL_TICKS);
 }

@@ -126,15 +126,28 @@ void AircraftManager::BuildRenderSnapshot(std::vector<AircraftSnapshot>& out, un
         snap.lon = predLon;
         snap.velocity = tracked.state.velocity;
         snap.baroAltitude = tracked.state.baroAltitude;
+        snap.geoAltitude = tracked.state.geoAltitude;
+        snap.trueTrack = tracked.state.trueTrack;
+        snap.verticalRate = tracked.state.verticalRate;
         snap.headingSin = tracked.headingSin;
         snap.headingCos = tracked.headingCos;
+        snap.category = tracked.state.category;
+        snap.positionSource = tracked.state.positionSource;
+        snap.spi = tracked.state.spi;
 
-        const char* cs = tracked.state.callsign.c_str();
-        size_t len = std::min(tracked.state.callsign.length(), sizeof(snap.callsign) - 1);
-        while (len > 0 && cs[len - 1] == ' ')
-            --len;
-        std::memcpy(snap.callsign, cs, len);
-        snap.callsign[len] = '\0';
+        auto copyTrimmed = [](const String& src, char* dst, size_t dstSize) {
+            const char* raw = src.c_str();
+            size_t len = std::min(static_cast<size_t>(src.length()), dstSize - 1);
+            while (len > 0 && raw[len - 1] == ' ')
+                --len;
+            std::memcpy(dst, raw, len);
+            dst[len] = '\0';
+        };
+
+        copyTrimmed(tracked.state.icao24, snap.icao24, sizeof(snap.icao24));
+        copyTrimmed(tracked.state.callsign, snap.callsign, sizeof(snap.callsign));
+        copyTrimmed(tracked.state.originCountry, snap.originCountry, sizeof(snap.originCountry));
+        copyTrimmed(tracked.state.squawk, snap.squawk, sizeof(snap.squawk));
 
         out.push_back(snap);
     }

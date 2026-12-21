@@ -4,18 +4,20 @@
 // The RGB bus/panel for ESP32-S3 is not pulled in by LovyanGFX.hpp itself
 #include <lgfx/v1/platforms/esp32s3/Panel_RGB.hpp>
 #include <lgfx/v1/platforms/esp32s3/Bus_RGB.hpp>
-#include <Wire.h>
+#include <lgfx/v1/touch/Touch_GT911.hpp>
 
 // Waveshare ESP32-S3-Touch-LCD-2.8C
 // ST7701 480x480 round IPS panel, driven by the ESP32-S3 RGB (LCD_CAM)
 // peripheral with a 3-wire SPI command interface. LCD reset, LCD chip-select
 // and touch reset live on a TCA9554PWR I2C expander (0x20), so init() must
 // drive those bits around the LovyanGFX bring-up.
+// Capacitive touch is a GT911 on the shared I2C bus (SDA=15, SCL=7, INT=16).
 // Pin map, timings and init commands are from Waveshare's Arduino demo.
 
 namespace ws28c
 {
     constexpr uint8_t TCA9554_ADDR   = 0x20;
+    constexpr uint8_t GT911_ADDR     = 0x5D;
     constexpr uint8_t REG_OUTPUT     = 0x01;
     constexpr uint8_t REG_CONFIG     = 0x03;
     constexpr uint8_t BIT_LCD_RST    = 0x01;  // EXIO1
@@ -23,16 +25,17 @@ namespace ws28c
     constexpr uint8_t BIT_LCD_CS     = 0x04;  // EXIO3
 
     constexpr int DISPLAY_SIZE  = 480;
+    constexpr int I2C_PORT      = 0;
     constexpr int PIN_I2C_SDA   = 15;
     constexpr int PIN_I2C_SCL   = 7;
+    constexpr int PIN_TP_INT    = 16;
     constexpr int PIN_BACKLIGHT = 6;
+    constexpr uint32_t I2C_FREQ = 400000;
 
     inline void expanderWrite(uint8_t reg, uint8_t value)
     {
-        Wire.beginTransmission(TCA9554_ADDR);
-        Wire.write(reg);
-        Wire.write(value);
-        Wire.endTransmission();
+        const uint8_t buf[2] = { reg, value };
+        lgfx::i2c::transactionWrite(I2C_PORT, TCA9554_ADDR, buf, sizeof(buf), I2C_FREQ);
     }
 
     inline void expanderOutput(uint8_t value)
@@ -119,6 +122,7 @@ class LGFX : public lgfx::LGFX_Device
 {
     Panel_ST7701_WS28C _panel;
     lgfx::Bus_RGB _bus;
+    lgfx::Touch_GT911 _touch;
 
 public:
     LGFX(void)
@@ -190,6 +194,24 @@ public:
             _bus.config(cfg);
             _panel.setBus(&_bus);
         }
+        {
+            auto cfg = _touch.config();
+            cfg.x_min           = 0;
+            cfg.x_max           = ws28c::DISPLAY_SIZE - 1;
+            cfg.y_min           = 0;
+            cfg.y_max           = ws28c::DISPLAY_SIZE - 1;
+            cfg.pin_int         = -1; // Poll over I2C to avoid INT polarity mismatch
+            cfg.pin_rst         = -1; // Reset is driven via TCA9554 EXIO2 in init()
+            cfg.bus_shared      = false;
+            cfg.offset_rotation = 0;
+            cfg.i2c_port        = ws28c::I2C_PORT;
+            cfg.i2c_addr        = ws28c::GT911_ADDR;
+            cfg.pin_sda         = ws28c::PIN_I2C_SDA;
+            cfg.pin_scl         = ws28c::PIN_I2C_SCL;
+            cfg.freq            = ws28c::I2C_FREQ;
+            _touch.config(cfg);
+            _panel.setTouch(&_touch);
+        }
         setPanel(&_panel);
     }
 
@@ -197,21 +219,28 @@ public:
     {
         using namespace ws28c;
 
-        // I2C expander (shared bus: touch, IMU, RTC) and backlight
-        Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+        // Shared I2C bus (expander, GT911 touch, IMU, RTC) and backlight
+        lgfx::i2c::init(I2C_PORT, PIN_I2C_SDA, PIN_I2C_SCL);
         pinMode(PIN_BACKLIGHT, OUTPUT);
         digitalWrite(PIN_BACKLIGHT, HIGH);
+
+        // Hold GT911 INT low during reset so it latches I2C address 0x5D
+        pinMode(PIN_TP_INT, OUTPUT);
+        digitalWrite(PIN_TP_INT, LOW);
 
         // All expander pins as outputs
         expanderWrite(REG_CONFIG, 0x00);
 
-        // Pulse LCD reset (touch reset is unused, hold high)
+        // Pulse LCD and touch resets together
         expanderOutput(BIT_TP_RST | BIT_LCD_RST | BIT_LCD_CS);
         delay(10);
-        expanderOutput(BIT_TP_RST | BIT_LCD_CS);
+        expanderOutput(BIT_LCD_CS);
         delay(20);
         expanderOutput(BIT_TP_RST | BIT_LCD_RST | BIT_LCD_CS);
         delay(120);
+
+        // Release GT911 INT to input now that its I2C address is latched
+        pinMode(PIN_TP_INT, INPUT);
 
         // Hold CS low across the whole 3-wire SPI init sequence
         expanderOutput(BIT_TP_RST | BIT_LCD_RST);
