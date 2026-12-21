@@ -48,8 +48,14 @@ public:
     // around the limb's pivot from its data-pivot attribute.
     void setLimbAngle(LimbId limb, float degrees);
 
-    // Returns true if any limb angle changed since the last render() (or if
-    // the figure has not been rendered yet).
+    // Sets the paper/background color (native unswapped RGB565), re-bakes the
+    // static backdrop and foreground caches, and marks the full frame dirty.
+    void setBackgroundColor(uint16_t color565);
+
+    uint16_t backgroundColor() const { return bgColor565_; }
+
+    // Returns true if any limb angle or background color changed since the last
+    // render() (or if the figure has not been rendered yet).
     bool isDirty() const { return dirty_; }
 
     // Renders the updated figure into `target` (must be 480x480 16-bit RGB565
@@ -68,6 +74,15 @@ private:
         std::vector<float> xy;   // viewBox coordinates (base pose, pre-rotation)
     };
 
+    struct StaticPoly
+    {
+        bool fill;
+        bool closed;
+        uint16_t color;
+        float radius;
+        std::vector<int32_t> xy;
+    };
+
     struct Limb
     {
         float pivotX = 0.0f;
@@ -79,11 +94,13 @@ private:
     };
 
     Limb limbs_[LIMB_COUNT];
+    std::vector<StaticPoly> bgPolys_;
+    std::vector<StaticPoly> fgPolys_;
     std::vector<int32_t> scratch_;    // rotated limb points (screen coords)
     std::vector<int32_t> crossings_;  // scanline fill edge crossings
 
     // Pre-rendered static caches
-    lgfx::LGFX_Sprite bgSprite_;      // 480x480 in PSRAM (white + circle)
+    lgfx::LGFX_Sprite bgSprite_;      // 480x480 in PSRAM (paper + circle)
     lgfx::LGFX_Sprite fgSprite_;      // tight torso+head crop in internal SRAM
     struct RowSpan { int16_t x0; int16_t x1; };
     std::vector<RowSpan> fgSpans_;    // per-row opaque [x0, x1] in fgSprite_
@@ -92,8 +109,11 @@ private:
     int16_t fgW_ = 0;
     int16_t fgH_ = 0;
 
+    uint16_t bgColor565_ = 0xFFFFu;   // native RGB565 (unswapped)
     bool initialized_ = false;
     bool dirty_ = true;
+
+    void bakeStaticLayers();
 
     void drawPolyFast(uint16_t* buf, int32_t bufW, int32_t bufH,
                       const int32_t* xy, size_t count,

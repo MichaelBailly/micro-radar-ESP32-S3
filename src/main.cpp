@@ -12,6 +12,19 @@ const char* preconfiguredWifiPassword = "";
 
 constexpr int SCREEN_SIZE = 480;
 
+// Tap cycles: white -> 5 soft pastel colors -> white.
+constexpr uint16_t kBackgroundPalette[] = {
+    lgfx::color565(255, 255, 255), // White
+    lgfx::color565(245, 192, 198), // Soft pink
+    lgfx::color565(184, 230, 204), // Soft mint
+    lgfx::color565(186, 218, 244), // Soft sky blue
+    lgfx::color565(214, 192, 228), // Soft lavender
+    lgfx::color565(250, 230, 174), // Soft buttercream
+};
+constexpr size_t kBackgroundPaletteSize = sizeof(kBackgroundPalette) / sizeof(kBackgroundPalette[0]);
+constexpr uint32_t kTouchPollIntervalMs = 20;
+constexpr uint32_t kTapDebounceMs = 200;
+
 LGFX display;
 static LGFX_Sprite sprite(&display);
 static VitruveFigure figure;
@@ -76,6 +89,26 @@ void loop()
     const uint32_t nowMs = millis();
     const float dt = (nowMs - lastFrameMs) * 0.001f;
     lastFrameMs = nowMs;
+
+    // Poll touchscreen for taps and cycle background color.
+    static uint32_t lastTouchPollMs = 0;
+    static uint32_t lastTapMs = 0;
+    static bool wasTouched = false;
+    static size_t bgColorIndex = 0;
+
+    if (nowMs - lastTouchPollMs >= kTouchPollIntervalMs)
+    {
+        lastTouchPollMs = nowMs;
+        int32_t tx = 0, ty = 0;
+        const bool touched = display.getTouch(&tx, &ty);
+        if (touched && !wasTouched && (nowMs - lastTapMs >= kTapDebounceMs))
+        {
+            lastTapMs = nowMs;
+            bgColorIndex = (bgColorIndex + 1) % kBackgroundPaletteSize;
+            figure.setBackgroundColor(kBackgroundPalette[bgColorIndex]);
+        }
+        wasTouched = touched;
+    }
 
     const ApiServer::LimbCommand& cmd = apiServer.GetLimbCommand();
     if (cmd.manualMode)

@@ -19,7 +19,6 @@ constexpr float kScale = static_cast<float>(kScreenSize) / 800.0f; // viewBox ->
 constexpr float kFlatTol = 0.8f;                                   // bezier flatness, viewBox units (~0.48 px)
 constexpr float kMinStrokeRadius = 0.6f;                           // minimum stroke half-width, screen px
 
-constexpr uint16_t kWhiteRaw = 0xFFFFu;
 constexpr uint16_t kTranspKey565 = 0xF81Fu; // TFT_MAGENTA
 constexpr uint16_t kTranspKeyRaw = static_cast<uint16_t>((kTranspKey565 >> 8) | (kTranspKey565 << 8));
 
@@ -31,15 +30,6 @@ struct FlatPoly
     uint16_t color;
     float radius;
     std::vector<float> xy;
-};
-
-struct StaticPoly
-{
-    bool fill;
-    bool closed;
-    uint16_t color;
-    float radius;
-    std::vector<int32_t> xy;
 };
 
 static inline uint16_t swap16(uint16_t v)
@@ -218,26 +208,26 @@ void bakeFillScanline(lgfx::LGFX_Sprite& target, const int32_t* xy, size_t count
     }
 }
 
-void bakePoly(lgfx::LGFX_Sprite& target, const StaticPoly& p,
+void bakePoly(lgfx::LGFX_Sprite& target, const int32_t* xy, size_t count,
+              bool fill, bool closed, uint16_t color, float radius,
               int32_t offX, int32_t offY, std::vector<int32_t>& crossings,
               uint8_t* maskBuf = nullptr, int32_t maskW = 0, int32_t maskH = 0)
 {
-    const size_t count = p.xy.size() / 2;
     if (count < 2)
         return;
-    if (p.fill)
+    if (fill)
     {
-        bakeFillScanline(target, p.xy.data(), count, offX, offY, p.color,
+        bakeFillScanline(target, xy, count, offX, offY, color,
                          crossings, maskBuf, maskW, maskH);
         return;
     }
-    const int32_t* pts = p.xy.data();
+    const int32_t* pts = xy;
     for (size_t i = 0; i + 1 < count; ++i, pts += 2)
         target.drawWideLine(pts[0] - offX, pts[1] - offY,
-                            pts[2] - offX, pts[3] - offY, p.radius, p.color);
-    if (p.closed && count > 2)
+                            pts[2] - offX, pts[3] - offY, radius, color);
+    if (closed && count > 2)
         target.drawWideLine(pts[0] - offX, pts[1] - offY,
-                            p.xy[0] - offX, p.xy[1] - offY, p.radius, p.color);
+                            xy[0] - offX, xy[1] - offY, radius, color);
 }
 
 static bool rectsOverlap(const VitruveFigure::DirtyRect& a, const VitruveFigure::DirtyRect& b)
@@ -280,8 +270,8 @@ bool VitruveFigure::begin()
     doc.clear();
     doc.shrink_to_fit();
 
-    std::vector<StaticPoly> bgPolys;
-    std::vector<StaticPoly> fgPolys;
+    bgPolys_.clear();
+    fgPolys_.clear();
     bool seenLimb = false;
 
     for (FlatPoly& p : polys)
@@ -308,9 +298,9 @@ bool VitruveFigure::begin()
             for (float v : p.xy)
                 sp.xy.push_back((int32_t)lroundf(v * kScale));
             if (!seenLimb)
-                bgPolys.push_back(std::move(sp));
+                bgPolys_.push_back(std::move(sp));
             else
-                fgPolys.push_back(std::move(sp));
+                fgPolys_.push_back(std::move(sp));
         }
     }
     polys.clear();
@@ -322,7 +312,7 @@ bool VitruveFigure::begin()
             Serial.printf("vitruve: no geometry found for limb '%s'\n", kLimbIds[i]);
     }
 
-    // 1. Bake static backdrop (white + Vitruvian circle) once in PSRAM.
+    // 1. Allocate static backdrop sprite (paper + Vitruvian circle) in PSRAM.
     bgSprite_.setColorDepth(16);
     bgSprite_.setPsram(true);
     if (bgSprite_.createSprite(kScreenSize, kScreenSize) == nullptr)
@@ -330,16 +320,13 @@ bool VitruveFigure::begin()
         Serial.println("vitruve: failed to allocate backdrop sprite");
         return false;
     }
-    bgSprite_.fillSprite(TFT_WHITE);
-    for (const StaticPoly& p : bgPolys)
-        bakePoly(bgSprite_, p, 0, 0, crossings_);
 
-    // 2. Bake static foreground (torso + head) once into a tight internal-SRAM
-    // sprite with clean white-blended AA edges and chroma-key transparency.
-    if (!fgPolys.empty())
+    // 2. Allocate static foreground sprite (torso + head) into a tight
+    // internal-SRAM crop.
+    if (!fgPolys_.empty())
     {
         int32_t minX = kScreenSize, minY = kScreenSize, maxX = 0, maxY = 0;
-        for (const StaticPoly& p : fgPolys)
+        for (const StaticPoly& p : fgPolys_)
         {
             for (size_t i = 0; i + 1 < p.xy.size(); i += 2)
             {
@@ -372,15 +359,40 @@ bool VitruveFigure::begin()
                 return false;
             }
         }
+    }
 
-        fgSprite_.fillSprite(TFT_WHITE);
+    bakeStaticLayers();
+    initialized_ = false;
+    dirty_ = true;
+    return true;
+}
+
+void VitruveFigure::bakeStaticLayers()
+{
+    // Bake static backdrop (paper + Vitruvian circle).
+    bgSprite_.fillSprite(bgColor565_);
+    for (const StaticPoly& p : bgPolys_)
+    {
+        const uint16_t col = p.fill ? bgColor565_ : p.color;
+        bakePoly(bgSprite_, p.xy.data(), p.xy.size() / 2,
+                 p.fill, p.closed, col, p.radius, 0, 0, crossings_);
+    }
+
+    // Bake static foreground (torso + head) with paper-blended AA edges and
+    // chroma-key transparency outside the torso/head fill mask.
+    if (fgW_ > 0 && fgH_ > 0 && !fgPolys_.empty())
+    {
+        fgSprite_.fillSprite(bgColor565_);
         std::vector<uint8_t> fillMask((size_t)fgW_ * (size_t)fgH_, 0);
-        for (const StaticPoly& p : fgPolys)
-            bakePoly(fgSprite_, p, fgX_, fgY_, crossings_, fillMask.data(), fgW_, fgH_);
+        for (const StaticPoly& p : fgPolys_)
+        {
+            const uint16_t col = p.fill ? bgColor565_ : p.color;
+            bakePoly(fgSprite_, p.xy.data(), p.xy.size() / 2,
+                     p.fill, p.closed, col, p.radius,
+                     fgX_, fgY_, crossings_, fillMask.data(), fgW_, fgH_);
+        }
 
-        // Convert untouched white pixels outside the torso/head fill mask to
-        // chroma-key transparent, preserving pure white-blended AA ink edges,
-        // and record each row's tight opaque [x0, x1] span to speed up blitting.
+        const uint16_t bgRaw = swap16(bgColor565_);
         uint16_t* fgBuf = (uint16_t*)fgSprite_.getBuffer();
         fgSpans_.resize((size_t)fgH_);
         for (int32_t row = 0; row < fgH_; ++row)
@@ -390,7 +402,7 @@ bool VitruveFigure::begin()
             int16_t x0 = fgW_, x1 = -1;
             for (int32_t col = 0; col < fgW_; ++col)
             {
-                if (rbuf[col] == kWhiteRaw && rmask[col] == 0)
+                if (rbuf[col] == bgRaw && rmask[col] == 0)
                 {
                     rbuf[col] = kTranspKeyRaw;
                 }
@@ -403,10 +415,16 @@ bool VitruveFigure::begin()
             fgSpans_[row] = {x0, x1};
         }
     }
+}
 
+void VitruveFigure::setBackgroundColor(uint16_t color565)
+{
+    if (bgColor565_ == color565)
+        return;
+    bgColor565_ = color565;
+    bakeStaticLayers();
     initialized_ = false;
     dirty_ = true;
-    return true;
 }
 
 void VitruveFigure::setLimbAngle(LimbId limb, float degrees)
@@ -531,7 +549,8 @@ void VitruveFigure::render(lgfx::LGFX_Sprite& target, std::vector<DirtyRect>& ou
                 if (sy < minY) minY = sy;
                 if (sy > maxY) maxY = sy;
             }
-            drawPolyFast(dst, bufW, bufH, dstXY, n, p.fill, p.closed, p.color);
+            const uint16_t polyColor = p.fill ? bgColor565_ : p.color;
+            drawPolyFast(dst, bufW, bufH, dstXY, n, p.fill, p.closed, polyColor);
         }
 
         DirtyRect currBounds{};
