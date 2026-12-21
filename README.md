@@ -1,109 +1,275 @@
-<h1 align=center>
-  📡 Micro Radar 2
-</h1>
-<h6 align=center>
-  a tiny open-source flight radar for your desk — now bigger
-</h6>
-<p align=center>
-  <a href="#about">ABOUT</a> - <a href="#prerequisites">PREREQUISITES</a> - <a href="#usage">USAGE</a> - <a href="#faq">FAQ</a>
-</p>
+# Vitruve
 
-## About
+An animated Vitruvian figure for your desk, built with a round touchscreen
+and an ESP32-S3. Its arms and legs move automatically; tap the screen to
+change the background or send it a pose over Wi-Fi.
 
-This is a port of the original [Micro Radar](../micro-radar) to the [Waveshare ESP32-S3 Touch LCD 2.8C](https://www.waveshare.com/product/esp32-s3-touch-lcd-2.8c.htm): a 2.8" round 480×480 IPS display (ST7701) with an ESP32-S3. It shows the exact same information as the original 240×240 build — a radar sweep, rings, and tracked aircraft with callsign, speed and altitude — just rendered at double the resolution.
+[Parts & tools](#parts-and-tools) · [Print the enclosure](#1-print-the-enclosure) ·
+[Flash & test](#2-flash-and-test-the-board) · [Assembly](#3-assemble-the-enclosure) ·
+[Use](#4-use-your-vitruve) · [Troubleshooting](#troubleshooting)
 
-Compared to the original project:
+## Before you start
 
-- **Screen**: 240×240 GC9A01 (SPI) → 480×480 ST7701 (RGB parallel + 3-wire SPI init), so the same UI is drawn 2× bigger
-- **MCU**: ESP32-C3 → ESP32-S3 (with octal PSRAM, used for the framebuffers)
-- **Enclosure**: the original `hardware/` files don't fit this board and are not included — it's a bare dev board for now
+This guide covers a USB-powered device using the
+[Waveshare ESP32-S3-Touch-LCD-2.8C](https://www.waveshare.com/product/esp32-s3-touch-lcd-2.8c.htm):
+the board already has a 2.8-inch, 480 × 480 round touchscreen, so there is
+no display wiring or electronic soldering to do. The printed enclosure and
+stand are optional; you can also run the firmware on the bare board.
 
-## Prerequisites
+> **Check the fit:** The four enclosure STL files are included, but the two
+> test gauges referenced by the V2.1 guide are not. The guide says physical
+> prototype validation is still required: check all clearances, fasteners
+> and cable routing on your own board and prints before final assembly.
 
-### Shopping List
+The [V2.1 printing and assembly guide](docs/Printing%20%26%20Assembly%20Guide%20%E2%80%94%20V2.1%20%28English%29.pdf)
+is the reference for the steps below. The
+[illustrated tutorial](docs/Illustrated%20Assembly%20Tutorial%20%E2%80%94%20Waveshare%20ESP32-S3-Touch-LCD-2.8C%20-%20V2.0%20%28English%29.pdf)
+shows the general assembly, but depicts an earlier V1 design, **not** the
+V2/V2.1 revisions. If you already have the V2 parts, the V2.1 guide says
+only the front bezel needs reprinting.
 
-- [ ] [Waveshare ESP32-S3 Touch LCD 2.8C](https://www.waveshare.com/product/esp32-s3-touch-lcd-2.8c.htm)
-- [ ] A USB-C cable with data lines (some cables are charge-only)
+## Parts and tools
 
-No soldering, no assembly: the screen is integrated into the board.
+### Shopping list
 
-### Accounts / API
+| Quantity | Part | Notes |
+|---|---|---|
+| 1 | [Waveshare ESP32-S3-Touch-LCD-2.8C](https://www.waveshare.com/product/esp32-s3-touch-lcd-2.8c.htm) | Use the **2.8C** model, with 16 MB flash and 8 MB PSRAM. |
+| 1 | [USB-C cable](https://www.amazon.com/dp/B0F87W6GZL) | For powering the board. To flash firmware, confirm it supports data or use a separate USB-C data cable. |
+| 1 | USB power supply | For powering the finished device away from a computer; no battery is required. |
 
-This project uses OpenSky's API for retrieving flight data.
+For the optional V2.1 enclosure, also gather:
 
-I highly recommend making an account, as it's free, and allows the radar to make many more requests per day (400 -> 4000), which makes the live view much more accurate. However, it isn't necessary if you prefer.
+| Quantity | Part | Purpose |
+|---|---|---|
+| 1 each | Printed front bezel, cradle, back cover and stand | Use the [supplied STL files](#1-print-the-enclosure). |
+| 2 | Printed test gauges, if available | The guide recommends them for checking clearances; their files are not included. |
+| 4 | M2 × 10 mm screws | Attach the cradle to the board's metal standoffs. |
+| 3 | M2 × 6 mm screws | Attach the cradle to the front bezel. |
+| 4 | M2 × 8 mm screws | Attach the back cover; heads no wider than 4.6 mm. |
+| 7 | M2 heat-set inserts | For nominal 3.2 mm diameter, 4 mm deep pockets; test the fit first. |
+| As needed | Soft pads | Support the black edge of the glass, approximately 0.3 mm thick when compressed. |
+| As needed | PLA filament | For the enclosure, stand and test gauges. |
 
-You can sign up [here](https://opensky-network.org), or search "OpenSky".
+### Tools and other requirements
 
-Further info on what to do with the account is in the usage section.
+- Computer with [VS Code](https://code.visualstudio.com/) and the
+  [PlatformIO IDE extension](https://platformio.org/install/ide?install=vscode),
+  plus internet access for the initial tool and library downloads.
+- A 2.4 GHz Wi-Fi network and its password, plus a phone or computer for
+  Wi-Fi setup.
+- For the enclosure: a 3D printer and slicer (or a printing service), a
+  small M2 screwdriver, a soldering iron with a suitable heat-set insert tip,
+  and a deburring tool.
 
-## Usage
+Keep the board away from hot inserts while they cool. Work with the board
+unplugged during mechanical assembly and do not press on the LCD glass.
 
-### Flashing the Firmware
+## 1. Print the enclosure
 
-You'll need [VS Code](https://code.visualstudio.com/) with the [PlatformIO IDE extension](https://marketplace.visualstudio.com/items?itemName=platformio.platformio-ide) installed. Once installed, restart VS Code, open the repository folder, and dependencies will pull in automatically.
+Skip this section and [assembly](#3-assemble-the-enclosure) if you are using
+the bare board.
 
-Plug the board in via its **USB** port (the one wired to the ESP32-S3's native USB, not the UART port), then hit the upload button (→) in the bottom status bar. If the board doesn't reboot with the new firmware automatically, hold the BOOT button and press RESET once, then release BOOT.
+1. Download these four STL files:
+   - [Front bezel](docs/models/front%20V2.1.stl)
+   - [Cradle](docs/models/cradle%20V2.1.stl)
+   - [Back cover](docs/models/cover%20V2.1.stl)
+   - [Stand](docs/models/stand%20V2.1.stl)
 
-If it won't upload, try:
+   Do not substitute the original Micro Radar's smaller-board enclosure.
+2. The guide recommends printing two test gauges first to check glass
+   clearance and mounting-hole alignment, but the gauge files are not
+   included. If you have the matching gauges, print and test them before the
+   full parts. Otherwise, check these fits carefully against the actual board
+   when dry-fitting the printed parts. Test an insert in a scrap pocket and
+   check your cable; adjust the design or print as necessary.
+3. Print the four enclosure parts separately, in millimeters at 100% scale.
+   The guide recommends PLA, a 0.4 mm nozzle, 0.20 mm layers, 3 perimeters
+   and 15–20% infill.
+4. Orient the **V2.1** front bezel outer-face-down, with no supports under
+   its four cover standoffs. Print the cradle flat-back-down with the board
+   supports facing up; print the cover and stand with their flat faces on the
+   build plate.
+5. Deburr the openings and dry-fit the printed parts with the board and
+   cable. Check that the cradle slides past the cover standoffs and that the
+   glass seats freely, without flexing.
 
-- Disconnect and reconnect the USB cable
-- Check that your cable supports data transfer (some USB-C cables are charge-only)
-- Try the other USB-C port on the board, and a different USB port on your computer
+The guide specifies a closed enclosure of approximately 110 × 110 ×
+36.4 mm. Its clearance checks are not a substitute for testing the physical
+parts; do not force the board or fasteners if anything does not fit.
 
-Read more about PlatformIO [here](https://docs.platformio.org/en/latest/).
+## 2. Flash and test the board
 
-### First Boot
+Test the board **before closing the enclosure**, while its ports and buttons
+are accessible.
 
-On first boot, the radar broadcasts a WiFi hotspot called `MicroRadar-Setup`. Connect to it from your phone or laptop and a configuration page will appear automatically (or go to your browser if it doesn't). Enter your WiFi credentials and hit save. The board will restart and connect to your network.
+### Install the firmware
 
-If the hotspot doesn't appear straight away, give it a moment. If it still hasn't appeared after 30 seconds, exit the WiFi settings on your device and go back in to force a refresh. It'll usually show up then.
+1. Download or clone this repository to your computer.
+2. Install VS Code and its PlatformIO IDE extension, then open the repository
+   folder in VS Code. PlatformIO will download the ESP32 platform and the
+   LovyanGFX and WiFiManager libraries on the first build; NanoSVG is
+   included in the repository.
+3. Connect the board to the computer with a USB-C **data** cable. The board
+   has both USB and USB-to-UART ports. The USB-to-UART port supports flashing
+   and serial debugging; see the
+   [Waveshare board guide](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.8C)
+   to identify the ports.
+4. In PlatformIO, select the `esp32-s3-devkitc-1` environment if prompted.
+   Click **Build** (✓), then **Upload** (→). Wait for the upload to finish.
+5. If the board does not start the firmware, press **RESET**. For boot logs,
+   use the USB-to-UART port and open the PlatformIO serial monitor at
+   **115200 baud**.
 
-### Configuration
+### Connect to Wi-Fi
 
-Once connected to your network, the radar config is accessible at [http://microradar.local](http://microradar.local) from any device on the same network.
+1. On first boot, the screen shows a connection message and, when Wi-Fi setup
+   is needed, the hotspot name **Vitruve-Setup**.
+2. On your phone or computer, connect to `Vitruve-Setup`. Open the captive
+   portal if prompted; if it does not appear, browse to
+   [http://192.168.4.1](http://192.168.4.1).
+3. Choose your **2.4 GHz** Wi-Fi network, enter its password and save. Allow
+   the device time to connect. Reconnect your phone or computer to the same
+   local network.
+4. Once connected, the figure should appear and its arms and legs should
+   animate. Tap the screen: the white background should change to pink.
+   Further taps cycle through mint, sky blue, lavender, buttercream and back
+   to white.
 
-Here you can set:
+The firmware attempts to reconnect using saved Wi-Fi credentials on later
+boots. The figure starts after the Wi-Fi setup/connection step. No flight
+data account or external API is needed.
 
-- **Location** (latitude and longitude): the centre point of your radar
-- **Radar radius**: how wide the scan extends (in degrees, 2 degrees is the limit to avoid rate limiting)
-- **Display options**: toggle visual elements
-- **OpenSky credentials**: your client ID and secret (if you've made an account - again, highly recommend!)
+## 3. Assemble the enclosure
 
-If you've made an OpenSky account (which I highly recommend), you can find your credentials under your account settings at opensky-network.org. With authentication, you get 4000 requests per day instead of 400, making the live view much more accurate. Read more about the API [here](https://opensky-network.org).
+Follow these steps for the **V2.1** enclosure after printing and testing the
+board. Refer to the [V2.1 guide](docs/Printing%20%26%20Assembly%20Guide%20%E2%80%94%20V2.1%20%28English%29.pdf)
+for its drawings. Unplug the board before handling it.
 
-This configuration page is accessible anytime the device is connected to WiFi, so you can tweak settings whenever you want.
+1. **Prepare the bezel.** Clean the openings and insert pockets. Heat-set
+   all seven M2 inserts straight into the empty front bezel: four for the
+   back cover and three for the cradle. Let them cool completely before
+   bringing the board near them.
+2. **Mount the board on the cradle.** Orient both USB ports downward. Align
+   the cradle with the four metal standoffs on the back of the board and
+   use the four M2 × 10 mm screws. Tighten gradually; check engagement and
+   ensure the screws do not bottom out or press on components.
+3. **Seat the display.** Place soft pads on the bezel's inner lip to support
+   the black border of the glass, not the active panel. Align the cradle's
+   four side notches with the cover standoffs and lower the board and cradle
+   straight into the bezel from the rear. The glass should sit centered and
+   freely, without pressure or flexing.
+4. **Secure the cradle.** From the rear, fasten the top-left, top-right and
+   bottom-right cradle mounting points with the three M2 × 6 mm screws.
+   Tighten progressively without stressing the glass.
+5. **Route and test the cable.** Connect the compact or right-angle USB-C
+   cable, route it behind the cradle toward the bottom exit, and dry-fit the
+   back cover. Check that the plug is fully seated, the cable can bend
+   freely and nothing is pinched. The guide's reference plug measures
+   11.2 × 7.8 × 3.5 mm with a 5 × 1 mm ribbon; check your actual cable.
+   Power the board and verify the display and touch still work, then unplug
+   it before closing.
+6. **Close and stand.** Fit the back cover with the four M2 × 8 mm screws,
+   checking the cable as you tighten. Attach the stand, check stability,
+   reconnect power and perform a final display and touch test.
 
-That's it! Once you've configured everything, you should see a live view of all flights over your location. Enjoy :)
+## 4. Use your Vitruve
 
-## FAQ
+Power the device by USB. Once it connects to Wi-Fi, the figure animates
+automatically. Tap anywhere on the display to cycle its six background
+colors.
 
-> the port is busy or doesn't exist
+### Choose a pose from a computer
 
-Restart VS Code *after* plugging in the device. If VS Code was already open, it may default to a stale port from before the device was connected.
+The device also offers an HTTP API on your local network. Its mDNS address
+is `vitruve.local`, on port **4040**. If mDNS does not work on your network,
+use the device's IP address from your router's connected-device list instead.
 
-If that doesn't work, look for the button with a small "Plug" icon on VS Code's bottom bar (it might say "auto" or similar). Click it and select the option that shows your device's name. Make sure you're using the board's native **USB** port, not the UART port.
-<br/><br/>
+To check the connection, open `http://vitruve.local:4040/health` in a
+browser on the same network. It should return `{"health":"ok"}`.
 
-> the screen stays black after flashing
+To send a pose, install [Node.js](https://nodejs.org/) 18 or later and run
+these commands from the repository folder:
 
-Hold BOOT, press RESET once, release BOOT, and re-upload. If it still stays black, open the serial monitor — the firmware logs bring-up progress there.
-<br/><br/>
+```bash
+# See the available named poses
+node scripts/vitruve.js --list
 
-> `ModuleNotFoundError: No module named 'intelhex'` when building
+# Send a named pose
+node scripts/vitruve.js disco
 
-This appears to be a Windows-specific issue. Either of these should fix it:
+# If vitruve.local is unavailable, use your device's IP address
+node scripts/vitruve.js dab 192.168.1.42
 
-**Option A:**
-1. Open the PlatformIO terminal (PlatformIO sidebar → Miscellaneous → PlatformIO Core CLI)
-2. Run `pip install intelhex`
-3. Rebuild
+# Set individual limbs
+node scripts/vitruve.js --custom --left-arm 90 --right-leg 180
+```
 
-**Option B:**
-1. Open a new terminal in VS Code (Terminal → New Terminal)
-2. Run `python -m pip install intelhex`
-3. Rebuild
+Replace `192.168.1.42` with your own device's IP. You can also set the
+`VITRUVE_HOST` environment variable instead of supplying the host each time.
 
-## Notes
+**The first pose request stops automatic animation.** Further requests
+change the pose; reset or power-cycle the board to restore animation.
+Touch color changes continue to work in manual mode.
 
-> Ported from the original [Micro Radar](../micro-radar), built with ♥︎ in London
+### HTTP API
+
+Send a `POST` to `/vitruve` with any of `left-arm`, `right-arm`, `left-leg`
+and `right-leg` as query parameters or form fields:
+
+```bash
+curl -X POST \
+  'http://vitruve.local:4040/vitruve?left-arm=90&right-arm=270&left-leg=345&right-leg=15'
+```
+
+The response contains the four applied angles:
+
+```json
+{"left-arm":90,"right-arm":270,"left-leg":345,"right-leg":15}
+```
+
+Angles are in degrees, wrapped around 360 and rounded to the nearest
+15 degrees. They rotate clockwise in screen coordinates around each shoulder
+or hip. Left and right refer to the figure's anatomical sides. Omitted
+limbs retain their last **manual** values, initially zero.
+
+The API has no authentication or encryption; use it only on a trusted
+network and do not expose port 4040 to the internet.
+
+## Troubleshooting
+
+- **Upload port missing or busy:** Check the data cable and select the board's
+  serial port in PlatformIO. Close any other serial monitor. Try the
+  USB-to-UART port and consult the
+  [Waveshare guide](https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.8C)
+  for drivers. If needed, hold **BOOT**, press **RESET**, release **BOOT**,
+  then retry the upload.
+- **Setup hotspot is missing:** Wait for the connection attempt to finish
+  and refresh your phone's Wi-Fi list. The board may already have connected
+  using saved credentials.
+- **Setup page does not open:** Connect to `Vitruve-Setup` and visit
+  `http://192.168.4.1` manually. Check that the selected network is 2.4 GHz
+  and the password is correct.
+- **Screen stays black or the figure never appears:** Check power and the
+  USB cable, press RESET and confirm Wi-Fi setup completed. Use the
+  USB-to-UART port and the serial monitor at 115200 baud to inspect boot
+  messages; check that the correct 2.8C board was used.
+- **`vitruve.local` does not resolve:** Ensure both devices are on the same
+  network and try the board's IP address instead. Check your router's
+  connected-device list for a device named `vitruve`.
+- **Display or cable does not fit:** Stop and dry-fit again. The enclosure
+  is not physically validated; check the inserts, glass clearance, screw
+  lengths and cable bend rather than forcing parts together.
+
+## Project files
+
+- [`src/main.cpp`](src/main.cpp): startup, Wi-Fi, animation and touch.
+- [`src/figure.cpp`](src/figure.cpp): SVG rendering and articulated limbs.
+- [`src/ApiServer.cpp`](src/ApiServer.cpp): local HTTP API.
+- [`assets/vitruve-animated-2.svg`](assets/vitruve-animated-2.svg): source
+  artwork; [`include/vitruve_svg.h`](include/vitruve_svg.h) embeds the SVG
+  used by the firmware.
+- [`platformio.ini`](platformio.ini): build configuration.
+
+Inspired by the build guide for
+[Micro Radar](https://github.com/AnthonySturdy/micro-radar).
